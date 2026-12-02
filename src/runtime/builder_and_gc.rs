@@ -903,6 +903,12 @@ impl CacheInner {
         std::str::from_utf8(key).expect("SSD store keys are ASCII manifest lines")
     }
 
+    fn indexed_ssd_block_exists(&self, key: &CacheKey) -> bool {
+        // An external SSD cache may reclaim blocks independently of MatrixCache.
+        (!matches!(self.ssd_store, SsdTierStore::External { .. }) && self.disk_index.contains_key(key))
+            || self.ssd_block_exists(key)
+    }
+
     fn ssd_block_exists(&self, key: &CacheKey) -> bool {
         if !self.ssd_store.holds_blocks() {
             return false;

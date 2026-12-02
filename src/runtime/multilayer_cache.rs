@@ -2968,6 +2968,17 @@ struct StagedSsdBatchWrite {
     admission_reason: CacheAdmissionReason,
 }
 
+/// A caller-provided SSD cache store for MatrixCache's encoded blocks.
+/// An evicted block must read as `CacheError::NotFound`.
+pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
+    fn get(&self, key: &str) -> Result<Vec<u8>, CacheError>;
+    fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError>;
+    fn delete(&self, key: &str) -> Result<(), CacheError>;
+    fn reset(&self) -> Result<(), CacheError>;
+    fn flush(&self) -> Result<(), CacheError>;
+    fn visit(&self, visitor: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError>;
+}
+
 #[derive(Debug, Clone)]
 enum SsdTierStore {
     /// No store at all, because the tier's capacity is zero.
@@ -2985,6 +2996,12 @@ enum SsdTierStore {
         #[cfg(feature = "rocksdb-ssd")]
         read_cache: Option<SsdReadCache>,
     },
+    External {
+        store: Arc<dyn SsdBlockStore>,
+        started: bool,
+        #[cfg(feature = "rocksdb-ssd")]
+        write_policy: SsdWritePolicy,
+    },
     Single(StorageEngineRocksDb),
     Multi(StorageEngineMultiSsd),
 }
@@ -2994,6 +3011,7 @@ impl SsdTierStore {
     fn resident_bytes(&self) -> usize {
         match self {
             Self::Disabled { .. } => 0,
+            Self::External { .. } => 0,
             Self::Single(store) => store.resident_bytes(),
             Self::Multi(multi) => multi.resident_bytes(),
         }
@@ -3091,6 +3109,7 @@ impl SsdTierStore {
     fn set_write_policy(&mut self, policy: SsdWritePolicy) {
         match self {
             Self::Disabled { write_policy, .. } => *write_policy = policy,
+            Self::External { write_policy, .. } => *write_policy = policy,
             Self::Single(store) => store.set_write_policy(policy),
             Self::Multi(store) => store.set_write_policy(policy),
         }
@@ -3100,6 +3119,7 @@ impl SsdTierStore {
     fn write_policy(&self) -> SsdWritePolicy {
         match self {
             Self::Disabled { write_policy, .. } => *write_policy,
+            Self::External { write_policy, .. } => *write_policy,
             Self::Single(store) => store.write_policy(),
             Self::Multi(store) => store.write_policy(),
         }
@@ -3110,6 +3130,7 @@ impl SsdTierStore {
             // Nothing to start, and reporting failure would make the caller treat an
             // intentionally absent tier as a broken one.
             Self::Disabled { .. } => true,
+            Self::External { started, .. } => { *started = true; true }
             Self::Single(storage) => storage.start(),
             Self::Multi(storage) => storage.start(),
         }
@@ -3118,6 +3139,7 @@ impl SsdTierStore {
     fn stop(&mut self) -> bool {
         match self {
             Self::Disabled { .. } => true,
+            Self::External { store, started, .. } => { *started = false; store.flush().is_ok() }
             Self::Single(storage) => storage.stop(),
             Self::Multi(storage) => storage.stop(),
         }
@@ -3128,6 +3150,7 @@ impl SsdTierStore {
             // Vacuously started: there is nothing to bring up, and answering false would send
             // the caller down its "start it, and fail if that does not work" path.
             Self::Disabled { .. } => true,
+            Self::External { started, .. } => *started,
             Self::Single(storage) => storage.is_started(),
             Self::Multi(storage) => storage.is_started(),
         }
@@ -3136,6 +3159,7 @@ impl SsdTierStore {
     fn peek(&self, key: &str) -> bool {
         match self {
             Self::Disabled { .. } => false,
+            Self::External { store, started, .. } => *started && store.get(key).is_ok(),
             Self::Single(storage) => storage.peek(key),
             Self::Multi(storage) => storage.peek(key),
         }
@@ -3156,6 +3180,7 @@ impl SsdTierStore {
     ) -> Result<T, CacheError> {
         match self {
             Self::Disabled { .. } => Err(CacheError::NotFound),
+            Self::External { .. } => self.get_owned(key).and_then(|bytes| read(&bytes)),
             Self::Single(storage) => storage.with_read_value(key, fill_cache, read),
             Self::Multi(storage) => storage.with_read_value(key, fill_cache, read),
         }
@@ -3164,6 +3189,7 @@ impl SsdTierStore {
     fn get_owned(&self, key: &str) -> Result<Vec<u8>, CacheError> {
         match self {
             Self::Disabled { .. } => Err(CacheError::NotFound),
+            Self::External { store, started, .. } => if *started { store.get(key) } else { Err(CacheError::Stopped) },
             Self::Single(storage) => storage.get_owned(key),
             Self::Multi(storage) => storage.get_owned(key),
         }
@@ -3173,6 +3199,7 @@ impl SsdTierStore {
         if fill_cache { return self.get_owned(key); }
         match self {
             Self::Disabled { .. } => Err(CacheError::NotFound),
+            Self::External { .. } => self.get_owned(key),
             Self::Single(storage) => storage.get_owned_with_cache_fill(key, false),
             Self::Multi(storage) => storage.get_owned_with_cache_fill(key, false),
         }
@@ -3182,6 +3209,7 @@ impl SsdTierStore {
     fn get_batch(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         match self {
             Self::Disabled { .. } => Ok(vec![None; keys.len()]),
+            Self::External { .. } => self.read_external_batch(keys.iter().map(String::as_str)),
             Self::Single(storage) => storage.get_batch(keys),
             Self::Multi(storage) => storage.get_batch(keys),
         }
@@ -3190,6 +3218,7 @@ impl SsdTierStore {
     fn get_unique_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         match self {
             Self::Disabled { .. } => Ok(vec![None; keys.len()]),
+            Self::External { .. } => self.read_external_batch(keys.iter().copied()),
             Self::Single(storage) => storage.get_unique_batch_refs(keys),
             Self::Multi(storage) => storage.get_unique_batch(keys),
         }
@@ -3199,6 +3228,7 @@ impl SsdTierStore {
         if fill_cache { return self.get_unique_batch(keys); }
         match self {
             Self::Disabled { .. } => Ok(vec![None; keys.len()]),
+            Self::External { .. } => self.read_external_batch(keys.iter().copied()),
             Self::Single(storage) => storage.get_unique_batch_refs_with_cache_fill(keys, false),
             Self::Multi(storage) => storage.get_unique_batch_with_cache_fill(keys, false),
         }
@@ -3214,6 +3244,7 @@ impl SsdTierStore {
             // holding the value, which costs a copy of the payload to build
             // -- and the `map(|_| ())` here threw it away. The view it
             // returns instead is a key and a length.
+            Self::External { store, started, .. } => if *started { store.put(key, value) } else { Err(CacheError::Stopped) },
             Self::Single(storage) => storage.put_view(key, value).map(|_| ()),
             Self::Multi(storage) => storage.put_view(key, value).map(|_| ()),
         }
@@ -3222,6 +3253,7 @@ impl SsdTierStore {
     fn put_batch(&mut self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
         match self {
             Self::Disabled { .. } => Ok(()),
+            Self::External { .. } => entries.into_iter().try_for_each(|(key, value)| self.put(&key, value)),
             Self::Single(storage) => storage.put_batch(entries).map(|_| ()),
             Self::Multi(storage) => storage.put_batch(entries).map(|_| ()),
         }
@@ -3231,6 +3263,7 @@ impl SsdTierStore {
         match self {
             // Deleting from a tier that holds nothing has already happened.
             Self::Disabled { .. } => Ok(()),
+            Self::External { store, .. } => store.delete(key),
             Self::Single(storage) => storage.delete(key),
             Self::Multi(storage) => storage.delete(key),
         }
@@ -3239,6 +3272,7 @@ impl SsdTierStore {
     fn delete_batch(&mut self, keys: &[String]) -> Result<(), CacheError> {
         match self {
             Self::Disabled { .. } => Ok(()),
+            Self::External { .. } => keys.iter().try_for_each(|key| self.delete(key)),
             Self::Single(storage) => storage.delete_batch(keys).map(|_| ()),
             Self::Multi(storage) => {
                 for key in keys {
@@ -3255,6 +3289,7 @@ impl SsdTierStore {
     fn reset(&mut self) -> Result<(), CacheError> {
         match self {
             Self::Disabled { .. } => Ok(()),
+            Self::External { store, .. } => store.reset(),
             Self::Single(storage) => storage.reset(),
             Self::Multi(storage) => storage.reset(),
         }
@@ -3268,6 +3303,7 @@ impl SsdTierStore {
         match self {
             // Nothing was ever written, so there is nothing to recover.
             Self::Disabled { .. } => Ok(()),
+            Self::External { store, .. } => store.visit(&mut |key, value| { callback(key, value); true }),
             Self::Single(storage) => storage.recover_view_data(callback),
             Self::Multi(storage) => storage.recover_view_data(callback),
         }
@@ -3279,9 +3315,17 @@ impl SsdTierStore {
     {
         match self {
             Self::Disabled { .. } => Ok(()),
+            Self::External { store, .. } => store.visit(callback),
             Self::Single(storage) => storage.visit_recovery_view_data(callback),
             Self::Multi(storage) => storage.visit_recovery_view_data(callback),
         }
+    }
+    fn read_external_batch<'a>(&self, keys: impl Iterator<Item = &'a str>) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        keys.map(|key| match self.get_owned(key) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(CacheError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }).collect()
     }
 }
 
@@ -3455,7 +3499,7 @@ impl MultiLayerCache {
                     fallback.cold_tier_migration_entries_per_round,
                     fallback.cold_tier_migration_interval_millis,
                 );
-                let cache = Self::build_with_options(fallback);
+                let cache = Self::build_with_options(fallback, None);
                 cache.configure_cold_tier_migration_worker(
                     migration.0,
                     Duration::from_millis(migration.1.max(1)),
@@ -3475,6 +3519,18 @@ impl MultiLayerCache {
     ///
     /// [`Self::with_options`] stays infallible and unchanged.
     pub fn try_with_options(options: CacheOptions) -> Result<Self, CacheError> {
+        Self::try_with_options_and_store(options, None)
+    }
+
+    /// Builds MatrixCache with a caller-provided store in its SSD tier.
+    pub fn try_with_ssd_store(options: CacheOptions, store: Arc<dyn SsdBlockStore>) -> Result<Self, CacheError> {
+        if options.ssd_capacity == 0 {
+            return Err(CacheError::InvalidConfig("an external SSD store requires nonzero SSD capacity".into()));
+        }
+        Self::try_with_options_and_store(options, Some(store))
+    }
+
+    fn try_with_options_and_store(options: CacheOptions, store: Option<Arc<dyn SsdBlockStore>>) -> Result<Self, CacheError> {
         let refusals = options.critical_findings();
         if !refusals.is_empty() {
             return Err(CacheError::InvalidConfig(
@@ -3491,7 +3547,7 @@ impl MultiLayerCache {
             options.cold_tier_migration_entries_per_round,
             options.cold_tier_migration_interval_millis,
         );
-        let cache = Self::build_with_options(options);
+        let cache = Self::build_with_options(options, store);
         if auto_recover_on_start {
             if ssd_recover_in_background {
                 cache.recover_pmem_index()?;
@@ -3507,12 +3563,13 @@ impl MultiLayerCache {
         Ok(cache)
     }
 
-    fn build_with_options(options: CacheOptions) -> Self {
+    fn build_with_options(options: CacheOptions, store: Option<Arc<dyn SsdBlockStore>>) -> Self {
         let cache = Self::with_tiering_policy_and_ssd_read_cache(
             options.disk_dir(),
             options.ssd_paths.clone(),
             options.tiering_policy(),
             options.block_options,
+            store,
             #[cfg(feature = "rocksdb-ssd")]
             options.ssd_read_cache.clone(),
         );
@@ -3583,7 +3640,7 @@ impl MultiLayerCache {
         tiering_policy: CacheTieringPolicy,
         block_options: CacheBlockOptions,
     ) -> Self {
-        Self::with_tiering_policy_and_ssd_read_cache(disk_dir, ssd_paths, tiering_policy, block_options,
+        Self::with_tiering_policy_and_ssd_read_cache(disk_dir, ssd_paths, tiering_policy, block_options, None,
             #[cfg(feature = "rocksdb-ssd")] None)
     }
 
@@ -3592,13 +3649,21 @@ impl MultiLayerCache {
         ssd_paths: Vec<PathBuf>,
         tiering_policy: CacheTieringPolicy,
         block_options: CacheBlockOptions,
+        store: Option<Arc<dyn SsdBlockStore>>,
         #[cfg(feature = "rocksdb-ssd")] read_cache: Option<SsdReadCache>,
     ) -> Self {
         let disk_dir = disk_dir.into();
         let _ = fs::create_dir_all(&disk_dir);
-        let mut ssd_store =
-            SsdTierStore::with_read_cache(&disk_dir, &ssd_paths, tiering_policy.ssd_capacity_bytes,
-                #[cfg(feature = "rocksdb-ssd")] read_cache);
+        let mut ssd_store = match store {
+            Some(store) => SsdTierStore::External {
+                store,
+                started: false,
+                #[cfg(feature = "rocksdb-ssd")]
+                write_policy: SsdWritePolicy::default(),
+            },
+            None => SsdTierStore::with_read_cache(&disk_dir, &ssd_paths, tiering_policy.ssd_capacity_bytes,
+                #[cfg(feature = "rocksdb-ssd")] read_cache),
+        };
         let _ = ssd_store.start();
         let legacy_block_files_possible =
             AtomicBool::new(CacheInner::probe_legacy_block_files(&disk_dir));
@@ -4780,7 +4845,7 @@ impl MultiLayerCache {
         if inner.pmem.contains_key(key) {
             return Some(CacheReadTier::Pmem);
         }
-        if inner.disk_index.contains_key(key) || inner.ssd_block_exists(key) {
+        if inner.indexed_ssd_block_exists(key) {
             return Some(CacheReadTier::Ssd);
         }
         None
@@ -7958,12 +8023,12 @@ impl MultiLayerCache {
                 Some((memory_value, CacheReadTier::Memory))
             } else if let Some(pmem_value) = inner.pmem_value(&key).cloned() {
                 Some((pmem_value, CacheReadTier::Pmem))
-            } else if inner.disk_index.contains_key(&key) || inner.ssd_block_exists(&key) {
+            } else if inner.indexed_ssd_block_exists(&key) {
                 Some((Arc::clone(&shared), CacheReadTier::Ssd))
             } else {
                 None
             }
-        } else if inner.disk_index.contains_key(&key) || inner.ssd_block_exists(&key) {
+        } else if inner.indexed_ssd_block_exists(&key) {
             Some((Arc::clone(&shared), CacheReadTier::Ssd))
         } else {
             None
