@@ -414,6 +414,190 @@ impl CacheReplacementPolicy {
 
 pub type PolicyKey = String;
 
+/// Queue transitions for the three-queue replacement policy. Queue heads
+/// are newest, and eviction walks the cold, hot, then warm queues.
+#[derive(Debug)]
+pub struct ReplacementTwoQueue {
+    hot: CacheKeyOrder,
+    warm: CacheKeyOrder,
+    cold: CacheKeyOrder,
+    hot_percent: usize,
+    warm_percent: usize,
+    refresh_millis: u64,
+    last_access_update: AHashMap<Arc<CacheKey>, u64>,
+}
+
+impl ReplacementTwoQueue {
+    pub fn new(hot_percent: usize, cold_percent: usize) -> Option<Self> {
+        let warm_percent = 100usize.checked_sub(hot_percent.checked_add(cold_percent)?)?;
+        if hot_percent == 0 || (hot_percent < 100 && cold_percent == 0) {
+            return None;
+        }
+        Some(Self {
+            hot: CacheKeyOrder::new(),
+            warm: CacheKeyOrder::new(),
+            cold: CacheKeyOrder::new(),
+            hot_percent,
+            warm_percent,
+            refresh_millis: 0,
+            last_access_update: AHashMap::new(),
+        })
+    }
+
+    pub fn insert(&mut self, key: CacheKey) -> bool {
+        self.insert_shared(Arc::new(key))
+    }
+
+    fn insert_shared(&mut self, key: Arc<CacheKey>) -> bool {
+        if self.hot.contains(&key) || self.warm.contains(&key) || self.cold.contains(&key) {
+            return false;
+        }
+        if self.refresh_millis != 0 {
+            self.last_access_update.insert(key.clone(), CoarseClock::now_millis());
+        }
+        self.hot.push_back_if_absent_shared(key);
+        self.rebalance();
+        true
+    }
+
+    /// Records an access after the caller has applied its refresh interval.
+    pub fn record_access(&mut self, key: &CacheKey, rebalance_on_access: bool) -> bool {
+        if self.hot.move_to_back(key) || self.warm.move_to_back(key) {
+            return true;
+        }
+        let Some(shared) = self.cold.shared_handle(key) else {
+            return false;
+        };
+        self.cold.remove(key);
+        self.warm.push_back_if_absent_shared(shared);
+        if rebalance_on_access {
+            self.rebalance();
+        }
+        true
+    }
+
+    pub fn remove(&mut self, key: &CacheKey) -> bool {
+        if !(self.hot.remove(key) || self.warm.remove(key) || self.cold.remove(key)) {
+            return false;
+        }
+        self.last_access_update.remove(key);
+        self.rebalance();
+        true
+    }
+
+    pub fn eviction_order(&self) -> impl Iterator<Item = &CacheKey> {
+        self.cold
+            .iter()
+            .chain(self.hot.iter())
+            .chain(self.warm.iter())
+    }
+
+    fn clear(&mut self) {
+        self.hot.clear();
+        self.warm.clear();
+        self.cold.clear();
+        self.last_access_update.clear();
+    }
+
+    fn structure_bytes(&self) -> usize {
+        self.hot.footprint_bytes().1
+            + self.warm.footprint_bytes().1
+            + self.cold.footprint_bytes().1
+            + map_table_bytes(&self.last_access_update)
+    }
+
+    fn read_needs_refresh(&self, key: &CacheKey, now: u64) -> bool {
+        if self.refresh_millis == 0 {
+            return self.hot.contains(key) || self.warm.contains(key) || self.cold.contains(key);
+        }
+        self.last_access_update
+            .get(key)
+            .is_some_and(|last| now.saturating_sub(*last) >= self.refresh_millis)
+    }
+
+    fn record_read(&mut self, key: &CacheKey, now: u64) {
+        if self.read_needs_refresh(key, now) && self.record_access(key, true) {
+            if let Some(last) = self.last_access_update.get_mut(key) {
+                *last = now;
+            }
+        }
+    }
+
+    fn rebalance(&mut self) {
+        let total = self.hot.len() + self.warm.len() + self.cold.len();
+        let warm_limit = total * self.warm_percent / 100;
+        while self.warm.len() > warm_limit {
+            self.cold.push_back_if_absent_shared(
+                self.warm.pop_front_shared().expect("warm queue above limit"),
+            );
+        }
+        let hot_limit = total * self.hot_percent / 100;
+        while self.hot.len() > hot_limit {
+            self.cold.push_back_if_absent_shared(
+                self.hot.pop_front_shared().expect("hot queue above limit"),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn two_queue_replays_reference_eviction_order() {
+    let mut queues = ReplacementTwoQueue::new(35, 30).unwrap();
+    let keys: Vec<_> = (0..7)
+        .map(|index| CacheKey::string(0, &index.to_string()))
+        .collect();
+    for key in &keys[..6] {
+        assert!(queues.insert(key.clone()));
+    }
+    for index in [4, 1, 2, 1, 3] {
+        assert!(queues.record_access(&keys[index], true));
+    }
+    assert!(queues.insert(keys[6].clone()));
+    assert!(queues
+        .eviction_order()
+        .eq([0, 2, 5, 4, 6, 1, 3].into_iter().map(|index| &keys[index])));
+    assert!(queues.remove(&keys[4]));
+    assert!(queues.remove(&keys[2]));
+    assert!(queues
+        .eviction_order()
+        .eq([0, 5, 1, 6, 3].into_iter().map(|index| &keys[index])));
+}
+
+#[cfg(test)]
+#[test]
+fn two_queue_supports_hot_only_and_rejects_invalid_percentages() {
+    for (hot, cold) in [(0, 30), (35, 0), (80, 30), (100, 1)] {
+        assert!(ReplacementTwoQueue::new(hot, cold).is_none());
+    }
+    let mut queues = ReplacementTwoQueue::new(100, 0).unwrap();
+    let first = CacheKey::string(0, "first");
+    let second = CacheKey::string(0, "second");
+    assert!(queues.insert(first.clone()));
+    assert!(queues.insert(second.clone()));
+    assert!(queues.record_access(&first, true));
+    assert!(queues.eviction_order().eq([&second, &first]));
+}
+
+#[cfg(test)]
+#[test]
+fn two_queue_throttles_access_updates_from_the_last_move() {
+    let mut queues = ReplacementTwoQueue::new(100, 0).unwrap();
+    queues.refresh_millis = 10;
+    let first = CacheKey::string(0, "first");
+    let second = CacheKey::string(0, "second");
+    assert!(queues.insert(first.clone()));
+    assert!(queues.insert(second.clone()));
+    let inserted_at = queues.last_access_update[&first];
+
+    queues.record_read(&first, inserted_at + 9);
+    assert!(queues.eviction_order().eq([&first, &second]));
+    queues.record_read(&first, inserted_at + 10);
+    assert!(queues.eviction_order().eq([&second, &first]));
+    assert!(!queues.read_needs_refresh(&first, inserted_at + 19));
+    assert!(queues.read_needs_refresh(&first, inserted_at + 20));
+}
+
 /// Sentinel for "no node" in the intrusive key lists below.
 const KEY_LIST_NIL: u32 = u32::MAX;
 

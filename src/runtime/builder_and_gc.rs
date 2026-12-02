@@ -1757,7 +1757,7 @@ impl CacheInner {
                 departing = Some((CacheTier::Memory, value.to_vec()));
             }
         }
-        self.memory_order.remove(key);
+        self.remove_memory_order_key(key);
         if let Some(value) = self.take_pmem_resident(key) {
             self.pmem_bytes = self.pmem_bytes.saturating_sub(value.len());
             self.stats.pmem_bytes = self.pmem_bytes as u64;
@@ -1960,6 +1960,13 @@ impl CacheInner {
             // list holds a position for every one ever released.
             order.compact_if_sparse(SHRINK_FLOOR);
         }
+    }
+
+    fn has_live_ttl_entry(&self, key: &CacheKey, now_millis: u64) -> bool {
+        !self.entry_expired(key, now_millis)
+            && (self.memory.contains_key(key)
+                || self.pmem.contains_key(key)
+                || self.indexed_ssd_block_exists(key))
     }
 
     fn entry_expired(&self, key: &CacheKey, now_millis: u64) -> bool {
@@ -2185,7 +2192,8 @@ impl CacheInner {
         // It is also the read most worth acting on: the first one is the
         // strongest evidence an entry is not the one-hit-wonder the insertion
         // point is there to filter out.
-        if self.memory_replacement_policy == CacheReplacementPolicy::Lru
+        if self.memory_two_queue.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, epoch))
+            || self.memory_replacement_policy == CacheReplacementPolicy::Lru
             || self.pmem_replacement_policy == CacheReplacementPolicy::Lru
             || self.ssd_replacement_policy == CacheReplacementPolicy::Lru
             || hits_before == 0
@@ -2207,13 +2215,18 @@ impl CacheInner {
     /// entry written early stays at the front however often it is read.
     fn refresh_access_order(&mut self, key: &CacheKey) {
         self.memory_order.touch_access(key);
+        if let Some(policy) = &mut self.memory_two_queue {
+            policy.record_read(key, CoarseClock::now_millis());
+        }
         self.pmem_order.touch_access(key);
         self.disk_order.touch_access(key);
     }
 
     fn record_hit(&mut self, key: &CacheKey, block_bytes: usize) {
         let seen_at = self.record_hit_metadata(key, block_bytes);
-        if !self.access_order_needs_refresh(seen_at) {
+        let refresh_two_queue = self.memory_two_queue.as_ref()
+            .is_some_and(|policy| policy.read_needs_refresh(key, CoarseClock::now_millis()));
+        if !refresh_two_queue && !self.access_order_needs_refresh(seen_at) {
             return;
         }
         // Advance the stamp with the move it describes. The extra lookup is on
@@ -2370,6 +2383,12 @@ impl CacheInner {
         if self.memory_bytes + value_len <= self.memory_capacity_bytes {
             return true;
         }
+        if let Some(policy) = &self.memory_two_queue {
+            return self.two_queue_memory_victim(policy).is_none_or(|(victim, reason, _)| {
+                reason == EvictionReason::Expired
+                    || self.access_frequency.estimate(key) >= self.access_frequency.estimate(victim)
+            });
+        }
         // The entry weighed against has to be one that could actually be
         // displaced. Eviction skips pinned entries, so a pinned entry is not a
         // trade on offer -- and weighing against one is not a conservative
@@ -2427,7 +2446,7 @@ impl CacheInner {
                             self.stats.stale_tier_copies_dropped.saturating_add(1);
                     }
                 }
-                self.memory_order.remove(key);
+                self.remove_memory_order_key(key);
             }
             CacheTier::Pmem => {
                 if self.pmem.contains_key(key) {
@@ -2518,6 +2537,9 @@ impl CacheInner {
                 }
             }
         } else {
+            if let Some(policy) = &mut self.memory_two_queue {
+                policy.insert_shared(Arc::clone(&shared));
+            }
             self.memory_order.push_back_if_absent_shared(shared);
         }
         self.memory_bytes += value_len;
@@ -2941,7 +2963,7 @@ impl CacheInner {
             // Drop the victim from the order as it is taken. Selection reads
             // that order, so leaving it until after the loop lets the next
             // round pick the same key, whose bytes are already gone.
-            self.memory_order.remove(&victim);
+            self.remove_memory_order_key(&victim);
             let Some(old_value) = self.take_resident(&victim) else {
                 // A key the order still listed but the tier no longer holds.
                 // It is gone from the order now, so the next round makes
@@ -3120,7 +3142,36 @@ impl CacheInner {
         }
     }
 
+    fn two_queue_memory_victim<'a>(
+        &self,
+        policy: &'a ReplacementTwoQueue,
+    ) -> Option<(&'a CacheKey, EvictionReason, u64)> {
+        let now = CoarseClock::now_millis();
+        let mut first = None;
+        let mut pinned = 0;
+        for (index, key) in policy.eviction_order().enumerate() {
+            if index >= EVICTION_CANDIDATE_WINDOW && first.is_some() {
+                break;
+            }
+            if self.is_pinned(key) {
+                pinned += 1;
+            } else if self.entry_expired(key, now) {
+                return Some((key, EvictionReason::Expired, pinned));
+            } else if first.is_none() {
+                first = Some((key, EvictionReason::Stale, pinned));
+                if !self.ttl_in_use {
+                    break;
+                }
+            }
+        }
+        first
+    }
+
     fn select_memory_eviction_victim(&mut self) -> Option<(CacheKey, EvictionReason, u64)> {
+        if let Some(policy) = &self.memory_two_queue {
+            return self.two_queue_memory_victim(policy)
+                .map(|(key, reason, pinned)| (key.clone(), reason, pinned));
+        }
         match self.memory_replacement_policy {
             CacheReplacementPolicy::Fifo => {
                 self.select_fifo_eviction_victim(&self.memory_order)
@@ -3144,6 +3195,20 @@ impl CacheInner {
                 self.apply_cold_tail_promotions(&picked.promote);
                 picked.victim
             }
+        }
+    }
+
+    fn remove_memory_order_key(&mut self, key: &CacheKey) {
+        self.memory_order.remove(key);
+        if let Some(policy) = &mut self.memory_two_queue {
+            policy.remove(key);
+        }
+    }
+
+    fn clear_memory_order(&mut self) {
+        self.memory_order.clear();
+        if let Some(policy) = &mut self.memory_two_queue {
+            policy.clear();
         }
     }
 
@@ -3677,7 +3742,7 @@ impl CacheInner {
                 removed_pinned_bytes = removed_pinned_bytes.max(value.len());
                 self.memory_bytes = self.memory_bytes.saturating_sub(value.len());
             }
-            self.memory_order.remove(key);
+            self.remove_memory_order_key(key);
             if remove_disk {
                 let disk_bytes = self.remove_disk_index(key).unwrap_or_default();
                 removed_pinned_bytes = removed_pinned_bytes.max(
@@ -3728,7 +3793,7 @@ impl CacheInner {
         self.disk_index.clear();
         self.record_key_index.clear_entries();
         self.disk_order.clear();
-        self.memory_order.clear();
+        self.clear_memory_order();
         self.pmem_order.clear();
         for mut pins in self.all_pins() {
             for (key, entry) in &pins.entries {

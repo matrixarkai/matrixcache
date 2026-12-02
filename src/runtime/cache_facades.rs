@@ -3664,6 +3664,11 @@ impl CacheKeyOrder {
 
     /// Remove and return the least recently used key.
     pub fn pop_front(&mut self) -> Option<CacheKey> {
+        self.pop_front_shared()
+            .map(|key| Arc::try_unwrap(key).unwrap_or_else(|shared| (*shared).clone()))
+    }
+
+    fn pop_front_shared(&mut self) -> Option<Arc<CacheKey>> {
         if self.head == CACHE_ORDER_NIL {
             return None;
         }
@@ -3678,12 +3683,7 @@ impl CacheKeyOrder {
         self.unlink_access(node);
         self.index.remove(&key);
         self.release(node);
-        // The index held the only other reference and has just dropped it, so
-        // this unwraps and the key is moved out for nothing. The fallback
-        // cannot be reached through this type's own methods -- only a clone of
-        // the whole order shares a key -- but a clone is the right answer if
-        // one ever does, rather than a panic.
-        Some(Arc::try_unwrap(key).unwrap_or_else(|shared| (*shared).clone()))
+        Some(key)
     }
 
     /// Keep only the keys for which `predicate` returns true. Order preserved.
