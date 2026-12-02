@@ -430,7 +430,7 @@ pub struct ReplacementTwoQueue {
 impl ReplacementTwoQueue {
     pub fn new(hot_percent: usize, cold_percent: usize) -> Option<Self> {
         let warm_percent = 100usize.checked_sub(hot_percent.checked_add(cold_percent)?)?;
-        if hot_percent == 0 || (hot_percent < 100 && cold_percent == 0) {
+        if hot_percent == 0 || (hot_percent < 100 && (cold_percent == 0 || warm_percent == 0)) {
             return None;
         }
         Some(Self {
@@ -445,19 +445,20 @@ impl ReplacementTwoQueue {
     }
 
     pub fn insert(&mut self, key: CacheKey) -> bool {
-        self.insert_shared(Arc::new(key))
-    }
-
-    fn insert_shared(&mut self, key: Arc<CacheKey>) -> bool {
         if self.hot.contains(&key) || self.warm.contains(&key) || self.cold.contains(&key) {
             return false;
         }
+        self.insert_new_shared(Arc::new(key));
+        true
+    }
+
+    /// Inserts a key after the resident map has established that it is new.
+    fn insert_new_shared(&mut self, key: Arc<CacheKey>) {
         if self.refresh_millis != 0 {
             self.last_access_update.insert(key.clone(), CoarseClock::now_millis());
         }
         self.hot.push_back_if_absent_shared(key);
         self.rebalance();
-        true
     }
 
     /// Records an access after the caller has applied its refresh interval.
@@ -516,7 +517,10 @@ impl ReplacementTwoQueue {
     }
 
     fn record_read(&mut self, key: &CacheKey, now: u64) {
-        if self.read_needs_refresh(key, now) && self.record_access(key, true) {
+        if (self.refresh_millis == 0 || self.read_needs_refresh(key, now))
+            && self.record_access(key, true)
+            && self.refresh_millis != 0
+        {
             if let Some(last) = self.last_access_update.get_mut(key) {
                 *last = now;
             }
@@ -567,7 +571,7 @@ fn two_queue_replays_reference_eviction_order() {
 #[cfg(test)]
 #[test]
 fn two_queue_supports_hot_only_and_rejects_invalid_percentages() {
-    for (hot, cold) in [(0, 30), (35, 0), (80, 30), (100, 1)] {
+    for (hot, cold) in [(0, 30), (35, 0), (60, 40), (80, 30), (100, 1)] {
         assert!(ReplacementTwoQueue::new(hot, cold).is_none());
     }
     let mut queues = ReplacementTwoQueue::new(100, 0).unwrap();

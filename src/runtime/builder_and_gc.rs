@@ -927,6 +927,15 @@ impl CacheInner {
         self.read_ssd_probe(key, fill_cache, SharedSsdProbe::capture)
     }
 
+    fn record_shared_read_miss(&self, started: Instant) {
+        self.read_counters.misses.fetch_add(1, Ordering::Relaxed);
+        self.read_counters
+            .shared_buffer_misses
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_get_latency(started);
+        self.record_read_through_latency(started);
+    }
+
     fn read_owned_ssd_probe(&self, key: &CacheKey, fill_cache: bool) -> Result<Option<OwnedSsdProbe>, CacheError> {
         self.read_ssd_probe(key, fill_cache, OwnedSsdProbe::capture)
     }
@@ -2538,7 +2547,7 @@ impl CacheInner {
             }
         } else {
             if let Some(policy) = &mut self.memory_two_queue {
-                policy.insert_shared(Arc::clone(&shared));
+                policy.insert_new_shared(Arc::clone(&shared));
             }
             self.memory_order.push_back_if_absent_shared(shared);
         }
