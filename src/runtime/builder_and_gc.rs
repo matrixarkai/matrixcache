@@ -308,10 +308,12 @@ impl MatrixCacheBuilder {
 
 const CACHE_BLOCK_MAGIC: &[u8; 8] = b"TSBCACHE";
 const CACHE_BLOCK_VERSION: u8 = 1;
+const CACHE_BLOCK_EXPIRY_VERSION: u8 = 2;
 const INLINE_SSD_STORE_KEY_BYTES: usize = 256;
 const CACHE_CODEC_RAW: u8 = 0;
 const CACHE_CODEC_ZSTD: u8 = 1;
 const CACHE_HEADER_LEN: usize = 8 + 1 + 1 + 8 + 8;
+const CACHE_EXPIRY_HEADER_LEN: usize = CACHE_HEADER_LEN + 8;
 /// The level a codec is built with when the first thing a thread does is
 /// decode. Decompression takes no level, so this only decides what an encode
 /// on the same thread would start from -- and `compress` re-parameterises when
@@ -492,18 +494,94 @@ fn with_cache_block_codec<T>(
 /// Split out of `encode_cache_block` so the compressed arm can frame straight
 /// from the codec's scratch buffer while it is still borrowed. The bytes are
 /// the ones that arm always wrote.
-fn frame_cache_block(original_len: usize, codec: u8, payload: &[u8]) -> Vec<u8> {
-    let mut block = Vec::with_capacity(CACHE_HEADER_LEN + payload.len());
+fn frame_cache_block_with_expiry(
+    original_len: usize,
+    codec: u8,
+    payload: &[u8],
+    expires_at_unix_millis: Option<u64>,
+) -> Vec<u8> {
+    let (version, header_len) = if expires_at_unix_millis.is_some() {
+        (CACHE_BLOCK_EXPIRY_VERSION, CACHE_EXPIRY_HEADER_LEN)
+    } else {
+        (CACHE_BLOCK_VERSION, CACHE_HEADER_LEN)
+    };
+    let mut block = Vec::with_capacity(header_len + payload.len());
     block.extend_from_slice(CACHE_BLOCK_MAGIC);
-    block.push(CACHE_BLOCK_VERSION);
+    block.push(version);
     block.push(codec);
     block.extend_from_slice(&(original_len as u64).to_le_bytes());
     block.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    if let Some(expiry) = expires_at_unix_millis {
+        block.extend_from_slice(&expiry.to_le_bytes());
+    }
     block.extend_from_slice(payload);
     block
 }
 
+fn cache_block_header_len(block: &[u8]) -> Result<usize, CacheError> {
+    let Some(version) = block.get(8) else {
+        return Err(CacheError::CorruptBlock("short header".to_string()));
+    };
+    let header_len = match *version {
+        CACHE_BLOCK_VERSION => CACHE_HEADER_LEN,
+        CACHE_BLOCK_EXPIRY_VERSION => CACHE_EXPIRY_HEADER_LEN,
+        _ => return Err(CacheError::CorruptBlock(format!("unsupported version {version}"))),
+    };
+    if block.len() < header_len {
+        return Err(CacheError::CorruptBlock("short header".to_string()));
+    }
+    Ok(header_len)
+}
+
+fn unix_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(not(feature = "rocksdb-ssd"))]
+fn read_ssd_file_expiry(path: &Path) -> Result<Option<u64>, CacheError> {
+    use std::io::Read;
+
+    let mut prefix = [0; CACHE_EXPIRY_HEADER_LEN];
+    let mut file = File::open(path)?;
+    let mut len = 0;
+    while len < prefix.len() {
+        match file.read(&mut prefix[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    cache_block_expiry(&prefix[..len])
+}
+
+fn cache_block_expiry(block: &[u8]) -> Result<Option<u64>, CacheError> {
+    if !block.starts_with(CACHE_BLOCK_MAGIC)
+        || block.get(8) != Some(&CACHE_BLOCK_EXPIRY_VERSION)
+    {
+        return Ok(None);
+    }
+    let header_len = cache_block_header_len(block)?;
+    let deadline = block[CACHE_HEADER_LEN..header_len].try_into()
+        .expect("expiry header has a wall-clock deadline");
+    Ok(Some(u64::from_le_bytes(deadline)))
+}
+
 fn encode_cache_block(value: &[u8], options: CacheBlockOptions) -> Result<Vec<u8>, CacheError> {
+    encode_cache_block_with_expiry(value, options, None)
+}
+
+fn encode_cache_block_with_expiry(
+    value: &[u8],
+    options: CacheBlockOptions,
+    expiry: Option<u64>,
+) -> Result<Vec<u8>, CacheError> {
+    let header_len = if expiry.is_some() { CACHE_EXPIRY_HEADER_LEN } else { CACHE_HEADER_LEN };
+    let frame = |codec, payload: &[u8]| frame_cache_block_with_expiry(value.len(), codec, payload, expiry);
     match options.compression {
         CacheCompression::Zstd { level } if value.len() >= options.min_compress_bytes => {
             with_cache_block_codec(level, |codec| {
@@ -512,17 +590,21 @@ fn encode_cache_block(value: &[u8], options: CacheBlockOptions) -> Result<Vec<u8
                 // it is, which is the same comparison as before. The payload
                 // that loses that comparison was never allocated: it is in the
                 // codec's scratch, which the next block reuses.
-                if CACHE_HEADER_LEN + compressed.len() < value.len() {
-                    Ok(frame_cache_block(value.len(), CACHE_CODEC_ZSTD, compressed))
+                if header_len + compressed.len() < value.len() {
+                    Ok(frame(CACHE_CODEC_ZSTD, compressed))
                 } else {
-                    Ok(frame_cache_block(value.len(), CACHE_CODEC_RAW, value))
+                    Ok(frame(CACHE_CODEC_RAW, value))
                 }
             })
         }
         CacheCompression::Zstd { .. } | CacheCompression::None => {
-            Ok(frame_cache_block(value.len(), CACHE_CODEC_RAW, value))
+            Ok(frame(CACHE_CODEC_RAW, value))
         }
     }
+}
+
+fn ssd_write_deadline(ttl_millis: u64) -> Option<u64> {
+    (ttl_millis != 0).then(|| unix_epoch_millis().saturating_add(ttl_millis))
 }
 
 #[cfg(not(feature = "rocksdb-ssd"))]
@@ -655,15 +737,7 @@ fn uncompressed_block_payload(block: &[u8]) -> Result<Option<&[u8]>, CacheError>
     if !block.starts_with(CACHE_BLOCK_MAGIC) {
         return Ok(Some(block));
     }
-    if block.len() < CACHE_HEADER_LEN {
-        return Err(CacheError::CorruptBlock("short header".to_string()));
-    }
-    let version = block[8];
-    if version != CACHE_BLOCK_VERSION {
-        return Err(CacheError::CorruptBlock(format!(
-            "unsupported version {version}"
-        )));
-    }
+    let header_len = cache_block_header_len(block)?;
     if block[9] != CACHE_CODEC_RAW {
         return Ok(None);
     }
@@ -677,12 +751,12 @@ fn uncompressed_block_payload(block: &[u8]) -> Result<Option<&[u8]>, CacheError>
             .try_into()
             .expect("cache block payload length slice"),
     ) as usize;
-    if block.len() != CACHE_HEADER_LEN + payload_len {
+    if block.len() - header_len != payload_len {
         return Err(CacheError::CorruptBlock(
             "payload length mismatch".to_string(),
         ));
     }
-    let payload = &block[CACHE_HEADER_LEN..];
+    let payload = &block[header_len..];
     if payload.len() != original_len {
         return Err(CacheError::CorruptBlock(
             "original length mismatch".to_string(),
@@ -756,15 +830,7 @@ fn decode_cache_block(block: &[u8]) -> Result<Vec<u8>, CacheError> {
     if !block.starts_with(CACHE_BLOCK_MAGIC) {
         return Ok(block.to_vec());
     }
-    if block.len() < CACHE_HEADER_LEN {
-        return Err(CacheError::CorruptBlock("short header".to_string()));
-    }
-    let version = block[8];
-    if version != CACHE_BLOCK_VERSION {
-        return Err(CacheError::CorruptBlock(format!(
-            "unsupported version {version}"
-        )));
-    }
+    let header_len = cache_block_header_len(block)?;
     let codec = block[9];
     let original_len = u64::from_le_bytes(
         block[10..18]
@@ -776,12 +842,12 @@ fn decode_cache_block(block: &[u8]) -> Result<Vec<u8>, CacheError> {
             .try_into()
             .expect("cache block payload length slice"),
     ) as usize;
-    if block.len() != CACHE_HEADER_LEN + payload_len {
+    if block.len() - header_len != payload_len {
         return Err(CacheError::CorruptBlock(
             "payload length mismatch".to_string(),
         ));
     }
-    let payload = &block[CACHE_HEADER_LEN..];
+    let payload = &block[header_len..];
     let decoded = match codec {
         CACHE_CODEC_RAW => payload.to_vec(),
         // The level matters only to the compressor; a codec built for this
@@ -947,17 +1013,30 @@ impl CacheInner {
         if !self.ssd_store.holds_blocks() { return Ok(None); }
         let store_key = Self::inline_ssd_store_key(key);
         match self.ssd_store.with_read_value(
-            Self::inline_ssd_store_key_str(&store_key), fill_cache, capture,
+            Self::inline_ssd_store_key_str(&store_key), fill_cache, |bytes| {
+                if self.unindexed_timed_ssd_block(key, bytes)? {
+                    return Err(CacheError::NotFound);
+                }
+                capture(bytes)
+            },
         ) {
             Ok(probe) => Ok(Some(probe)),
             Err(CacheError::NotFound) if !self.legacy_block_files_possible() => Ok(None),
             Err(CacheError::NotFound) => match fs::read(self.disk_path(key)) {
-                Ok(block) => Ok(Some(SsdReadProbe::Encoded(block))),
+                Ok(block) if !self.unindexed_timed_ssd_block(key, &block)? => {
+                    Ok(Some(SsdReadProbe::Encoded(block)))
+                }
+                Ok(_) => Ok(None),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(CacheError::Io(error)),
             },
             Err(error) => Err(error),
         }
+    }
+
+    fn unindexed_timed_ssd_block(&self, key: &CacheKey, block: &[u8]) -> Result<bool, CacheError> {
+        // Wait for recovery to install the deadline before a read can refill DRAM.
+        Ok(cache_block_expiry(block)?.is_some() && !self.disk_index.contains_key(key))
     }
 
     fn read_ssd_block(&self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
@@ -973,10 +1052,12 @@ impl CacheInner {
             .ssd_store
             .get_owned_with_cache_fill(Self::inline_ssd_store_key_str(&store_key), fill_cache)
         {
-            Ok(block) => Ok(Some(block)),
+            Ok(block) if !self.unindexed_timed_ssd_block(key, &block)? => Ok(Some(block)),
+            Ok(_) => Ok(None),
             Err(CacheError::NotFound) if !self.legacy_block_files_possible() => Ok(None),
             Err(CacheError::NotFound) => match fs::read(self.disk_path(key)) {
-                Ok(block) => Ok(Some(block)),
+                Ok(block) if !self.unindexed_timed_ssd_block(key, &block)? => Ok(Some(block)),
+                Ok(_) => Ok(None),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(err) => Err(CacheError::Io(err)),
             },
@@ -1013,6 +1094,13 @@ impl CacheInner {
             .map(|range| &store_key_buffer[range.clone()])
             .collect::<SmallVec<[&str; INLINE_BATCH_KEYS]>>();
         let mut blocks = self.ssd_store.get_unique_batch_with_cache_fill(&store_keys, fill_cache)?;
+        for (block, key) in blocks.iter_mut().zip(keys) {
+            if let Some(bytes) = block {
+                if self.unindexed_timed_ssd_block(key, bytes)? {
+                    *block = None;
+                }
+            }
+        }
         if !self.legacy_block_files_possible() {
             return Ok(blocks);
         }
@@ -1021,7 +1109,10 @@ impl CacheInner {
                 continue;
             }
             match fs::read(self.disk_path(key)) {
-                Ok(legacy_block) => *block = Some(legacy_block),
+                Ok(legacy_block) if !self.unindexed_timed_ssd_block(key, &legacy_block)? => {
+                    *block = Some(legacy_block);
+                }
+                Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(CacheError::Io(err)),
             }
@@ -1049,6 +1140,7 @@ impl CacheInner {
         self.charge_ssd_write(block.len() as u64);
         #[cfg(not(feature = "rocksdb-ssd"))]
         {
+            self.note_expiring_ssd_files(&block)?;
             let path = self.disk_path(key);
             let parent = path.parent().unwrap_or(&self.disk_dir).to_path_buf();
             let durable = self.ssd_block_durability;
@@ -1060,6 +1152,25 @@ impl CacheInner {
         self.ssd_store
             .put(Self::inline_ssd_store_key_str(&store_key), block)
             .map(|_| ())
+    }
+
+    #[cfg(not(feature = "rocksdb-ssd"))]
+    fn note_expiring_ssd_files(&self, block: &[u8]) -> Result<(), CacheError> {
+        if !block.starts_with(CACHE_BLOCK_MAGIC)
+            || block.get(8) != Some(&CACHE_BLOCK_EXPIRY_VERSION)
+        {
+            return Ok(());
+        }
+        let marker = self.disk_dir.join(".expiring-cache-blocks");
+        if !marker.exists() {
+            fs::create_dir_all(&self.disk_dir)?;
+            let marker_file = File::create(&marker)?;
+            if self.ssd_block_durability {
+                marker_file.sync_all()?;
+                sync_parent_dir(&marker)?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes a batch of encoded blocks, taking ownership so the store gets the
@@ -1079,6 +1190,7 @@ impl CacheInner {
         self.charge_ssd_write(written);
         #[cfg(not(feature = "rocksdb-ssd"))]
         for (key, block) in &entries {
+            self.note_expiring_ssd_files(block)?;
             let path = self.disk_path(key);
             let parent = path.parent().unwrap_or(&self.disk_dir).to_path_buf();
             let durable = self.ssd_block_durability;
@@ -1586,15 +1698,26 @@ impl CacheInner {
             let mut recovered = Vec::new();
             self.ssd_store
                 .recover_view_data(&mut |store_key: &str, view: StringViewBuffer| {
-                    recovered.push((store_key.to_string(), view.size()));
+                    recovered.push((store_key.to_string(), view.size(), view.cache_block_expiry));
                 })?;
-            for (store_key, block_len) in recovered {
+            let wall_now = unix_epoch_millis();
+            let coarse_now = CoarseClock::now_millis();
+            for (store_key, block_len, expiry) in recovered {
                 report.scanned_files = report.scanned_files.saturating_add(1);
                 let Some(record) = CacheManifestRecord::decode_line(&store_key) else {
                     report.skipped_files = report.skipped_files.saturating_add(1);
                     continue;
                 };
                 let key = record.key();
+                if let Some(deadline) = expiry {
+                    if deadline <= wall_now {
+                        self.delete_ssd_block(&key)?;
+                        report.skipped_files = report.skipped_files.saturating_add(1);
+                        continue;
+                    }
+                    self.ttl_in_use = true;
+                    self.set_entry_expiry(&key, deadline - wall_now, coarse_now);
+                }
                 let block_len = block_len as u64;
                 if recovered_index
                     .insert(self.shared_key(&key), block_len)
@@ -1642,6 +1765,9 @@ impl CacheInner {
             let mut recovered_order = VecDeque::new();
             let mut recovered_bytes = 0u64;
 
+            let has_expiring_blocks = self.disk_dir.join(".expiring-cache-blocks").exists();
+            let wall_now = if has_expiring_blocks { unix_epoch_millis() } else { 0 };
+            let coarse_now = CoarseClock::now_millis();
             for line in reader.lines() {
                 let line = line?;
                 let line = line.trim();
@@ -1672,6 +1798,18 @@ impl CacheInner {
                 if !metadata.is_file() {
                     report.skipped_files = report.skipped_files.saturating_add(1);
                     continue;
+                }
+                if has_expiring_blocks {
+                    if let Some(deadline) = read_ssd_file_expiry(&path)? {
+                        if deadline <= wall_now {
+                            fs::remove_file(&path)?;
+                            self.delete_ssd_block(&key)?;
+                            report.skipped_files = report.skipped_files.saturating_add(1);
+                            continue;
+                        }
+                        self.ttl_in_use = true;
+                        self.set_entry_expiry(&key, deadline - wall_now, coarse_now);
+                    }
                 }
                 let block_len = metadata.len().max(record.block_len);
                 if recovered_index
@@ -2052,6 +2190,9 @@ impl CacheInner {
                 admission_reason,
             ),
         );
+        if self.default_ttl_millis != 0 {
+            self.set_entry_expiry(key, self.default_ttl_millis, epoch);
+        }
     }
 
     /// Returns the epoch this entry was last read at, or `None` if this read is
@@ -2643,8 +2784,20 @@ impl CacheInner {
         }
         let raw_framing = matches!(self.block_options.compression, CacheCompression::None)
             || value.len() < self.block_options.min_compress_bytes;
+        let expiry = self.ttl_in_use.then(|| self.expiries.get(key).copied()).flatten();
+        let deadline = match expiry {
+            Some(expiry) => {
+                let remaining = expiry.saturating_sub(CoarseClock::now_millis());
+                if remaining == 0 {
+                    return false;
+                }
+                ssd_write_deadline(remaining)
+            }
+            None => None,
+        };
         if raw_framing {
-            let stored_bytes = value.len().saturating_add(CACHE_HEADER_LEN);
+            let header_len = if deadline.is_some() { CACHE_EXPIRY_HEADER_LEN } else { CACHE_HEADER_LEN };
+            let stored_bytes = value.len().saturating_add(header_len);
             if stored_bytes > self.tiering_policy.max_ssd_block_bytes
                 || stored_bytes > self.ssd_capacity_bytes
             {
@@ -2657,7 +2810,7 @@ impl CacheInner {
                 return false;
             }
         }
-        let Ok(block) = encode_cache_block(value, self.block_options) else {
+        let Ok(block) = encode_cache_block_with_expiry(value, self.block_options, deadline) else {
             self.stats.ssd_admission_rejected = self.stats.ssd_admission_rejected.saturating_add(1);
             return false;
         };

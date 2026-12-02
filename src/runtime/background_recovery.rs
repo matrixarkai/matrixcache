@@ -8,17 +8,26 @@ struct CacheSsdRecoveryWorker {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+struct RecoveredSsdBlock {
+    store_key: String,
+    key: CacheKey,
+    block_len: u64,
+    expiry: Option<u64>,
+}
+
 impl MultiLayerCache {
     fn install_recovered_ssd_batch(
         &self,
-        batch: &[(String, CacheKey, u64)],
+        batch: &[RecoveredSsdBlock],
         report: &mut CacheRecoverReport,
     ) -> Result<(), CacheError> {
         let mut inner = self.inner.write().expect("cache lock poisoned");
         if !inner.started {
             return Err(CacheError::Stopped);
         }
-        for (store_key, key, block_len) in batch {
+        let wall_now = unix_epoch_millis();
+        let coarse_now = CoarseClock::now_millis();
+        for RecoveredSsdBlock { store_key, key, block_len, expiry } in batch {
             let shared = inner.shared_key(key);
             if inner.disk_index.contains_key(&shared) {
                 report.skipped_files = report.skipped_files.saturating_add(1);
@@ -27,6 +36,21 @@ impl MultiLayerCache {
             if !inner.ssd_store.peek(store_key) {
                 report.skipped_files = report.skipped_files.saturating_add(1);
                 continue;
+            }
+            if let Some(deadline) = expiry {
+                if *deadline <= wall_now {
+                    // The iterator may have captured an older value. Recheck
+                    // the current record while holding the cache write lock.
+                    match inner.ssd_store.with_read_value(store_key, false, cache_block_expiry) {
+                        Ok(Some(current)) if current <= wall_now => inner.delete_ssd_block(key)?,
+                        Ok(_) | Err(CacheError::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                    report.skipped_files = report.skipped_files.saturating_add(1);
+                    continue;
+                }
+                inner.ttl_in_use = true;
+                inner.set_entry_expiry(key, deadline - wall_now, coarse_now);
             }
             inner.insert_disk_index(shared.clone(), *block_len);
             inner
@@ -95,7 +119,7 @@ impl MultiLayerCache {
             .name("matrixcache-ssd-recovery".to_string())
             .spawn(move || {
                 let mut report = CacheRecoverReport::default();
-                let mut batch = Vec::<(String, CacheKey, u64)>::with_capacity(batch_size);
+                let mut batch = Vec::with_capacity(batch_size);
                 let mut failure = None;
                 let scan_result = store.visit_recovery_view_data(&mut |store_key, view| {
                     if failure.is_some() || worker_stop.load(Ordering::Acquire) {
@@ -106,7 +130,12 @@ impl MultiLayerCache {
                         report.skipped_files = report.skipped_files.saturating_add(1);
                         return true;
                     };
-                    batch.push((store_key.to_string(), record.key(), view.size() as u64));
+                    batch.push(RecoveredSsdBlock {
+                        store_key: store_key.to_string(),
+                        key: record.key(),
+                        block_len: view.size() as u64,
+                        expiry: view.cache_block_expiry,
+                    });
                     if batch.len() >= batch_size {
                         if let Err(err) = cache.install_recovered_ssd_batch(&batch, &mut report) {
                             failure = Some(err.to_string());

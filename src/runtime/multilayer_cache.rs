@@ -2515,6 +2515,10 @@ struct CoarseClock {
     millis: AtomicU64,
 }
 
+fn ttl_duration_millis(ttl: Duration) -> u64 {
+    ttl.as_nanos().div_ceil(1_000_000).min(u128::from(u64::MAX)) as u64
+}
+
 impl CoarseClock {
     fn shared() -> &'static CoarseClock {
         static CLOCK: OnceLock<CoarseClock> = OnceLock::new();
@@ -3941,7 +3945,7 @@ impl MultiLayerCache {
         value: Vec<u8>,
         ttl: Duration,
     ) -> Result<(), CacheError> {
-        let ttl_millis = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
+        let ttl_millis = ttl_duration_millis(ttl);
         let started = Instant::now();
 
         // The write and the expiry stamp under one lock.
@@ -3960,7 +3964,9 @@ impl MultiLayerCache {
         if !inner.started {
             return Err(CacheError::Stopped);
         }
-        let result = inner.put_with_request(&key, value, None);
+        let result = inner.put_with_request_shared_ttl(
+            &key, Arc::<[u8]>::from(value), None, Some(ttl_millis),
+        );
         if result.is_ok() {
             if ttl_millis > 0 {
                 inner.ttl_in_use = true;
@@ -3990,10 +3996,7 @@ impl MultiLayerCache {
         if !inner.has_live_ttl_entry(key, now) {
             return Ok(false);
         }
-        let ttl_millis = ttl
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .min(u128::from(u64::MAX)) as u64;
+        let ttl_millis = ttl_duration_millis(ttl);
         inner.ttl_in_use |= ttl_millis != 0;
         inner.set_entry_expiry(key, ttl_millis, now);
         Ok(true)
@@ -4020,7 +4023,7 @@ impl MultiLayerCache {
     /// resident.
     pub fn set_default_ttl(&self, ttl: Duration) {
         let mut inner = self.inner.write().expect("cache lock poisoned");
-        inner.default_ttl_millis = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
+        inner.default_ttl_millis = ttl_duration_millis(ttl);
         if inner.default_ttl_millis > 0 {
             inner.ttl_in_use = true;
         }
@@ -13858,7 +13861,18 @@ impl CacheInner {
         value: Arc<[u8]>,
         request: Option<CacheAdmissionRequest>,
     ) -> Result<(), CacheError> {
-        let outcome = self.put_with_request_inner(key, Arc::clone(&value), request);
+        self.put_with_request_shared_ttl(key, value, request, None)
+    }
+
+    fn put_with_request_shared_ttl(
+        &mut self,
+        key: &CacheKey,
+        value: Arc<[u8]>,
+        request: Option<CacheAdmissionRequest>,
+        ttl_override_millis: Option<u64>,
+    ) -> Result<(), CacheError> {
+        let ttl_millis = ttl_override_millis.unwrap_or(self.default_ttl_millis);
+        let outcome = self.put_with_request_inner(key, Arc::clone(&value), request, ttl_millis);
         let stale_ssd = if matches!(outcome, Ok(false)) && self.disk_index.contains_key(key) {
             self.read_ssd_block(key)?
                 .map(|block| cache_block_matches_value(&block, &value))
@@ -13901,6 +13915,7 @@ impl CacheInner {
         key: &CacheKey,
         value: Arc<[u8]>,
         request: Option<CacheAdmissionRequest>,
+        ttl_millis: u64,
     ) -> Result<bool, CacheError> {
         // Reclaim a few lapsed entries before this write is placed. Done here
         // rather than inside the memory tier's admission: a cache with no
@@ -14038,8 +14053,10 @@ impl CacheInner {
         // allocating and copying the payload into its encoded block.
         let raw_framing = matches!(self.block_options.compression, CacheCompression::None)
             || value.len() < self.block_options.min_compress_bytes;
+        let deadline = ssd_write_deadline(ttl_millis);
         if raw_framing {
-            let block_len = value.len().saturating_add(CACHE_HEADER_LEN);
+            let header_len = if deadline.is_some() { CACHE_EXPIRY_HEADER_LEN } else { CACHE_HEADER_LEN };
+            let block_len = value.len().saturating_add(header_len);
             if block_len <= self.tiering_policy.max_ssd_block_bytes
                 && block_len <= self.ssd_capacity_bytes
                 && self.projected_ssd_install_bytes(&[], 0, key, block_len as u64, &mut None) > self.ssd_capacity_bytes as u64
@@ -14051,7 +14068,7 @@ impl CacheInner {
                 return Ok(false);
             }
         }
-        let block = encode_cache_block(&value, self.block_options)?;
+        let block = encode_cache_block_with_expiry(&value, self.block_options, deadline)?;
         let compressed = is_encoded_compressed_block(&block);
         let block_len = block.len();
         if block_len > self.tiering_policy.max_ssd_block_bytes
@@ -14238,7 +14255,8 @@ impl CacheInner {
                 self.stats.ssd_write_through_admissions =
                     self.stats.ssd_write_through_admissions.saturating_add(1);
             }
-            let block = encode_cache_block(&value, self.block_options)?;
+            let deadline = ssd_write_deadline(self.default_ttl_millis);
+            let block = encode_cache_block_with_expiry(&value, self.block_options, deadline)?;
             let compressed = is_encoded_compressed_block(&block);
             let block_len = block.len();
             if block_len > self.tiering_policy.max_ssd_block_bytes
@@ -15896,6 +15914,129 @@ mod refresh_ttl_tests {
     use super::*;
 
     #[test]
+    fn ttl_recovery_keeps_default_deadlines_after_async_writeback() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let key = CacheKey::string(1, "queued-ttl");
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            cache.set_default_ttl(Duration::from_secs(120));
+            cache.enqueue_async_writeback(key.clone(), vec![42]).unwrap();
+            assert_eq!(cache.drain_async_writeback(1).unwrap().drained, 1);
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 1);
+        assert!(matches!(cache.remaining_ttl(&key), Ok(Some(ttl)) if ttl > Duration::ZERO));
+        assert_eq!(cache.get(&key).unwrap(), Some(vec![42]));
+    }
+
+    #[cfg(feature = "rocksdb-ssd")]
+    #[test]
+    fn ttl_background_recovery_keeps_deadlines_and_hides_unindexed_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let expired = CacheKey::string(1, "offline-expired");
+        let live = CacheKey::string(1, "timed");
+        let now = unix_epoch_millis();
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            let mut inner = cache.inner.write().unwrap();
+            for (key, deadline) in [(&expired, now.saturating_sub(1)), (&live, now + 120_000)] {
+                inner.write_ssd_block(
+                    key, frame_cache_block_with_expiry(1, CACHE_CODEC_RAW, &[42], Some(deadline)),
+                ).unwrap();
+            }
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert!(cache.get_shared(&expired).unwrap().is_none());
+        assert!(cache.get(&live).unwrap().is_none());
+        let keys = [expired.clone(), live.clone()];
+        assert!(cache.get_shared_batch(&keys).unwrap().iter().all(Option::is_none));
+        assert!(cache.start_ssd_recovery_worker(1).unwrap());
+        let status = cache.wait_for_ssd_recovery().unwrap();
+        assert!(status.completed, "{status:?}");
+        assert_eq!(status.report.recovered_files, 1);
+        assert!(cache.get_shared(&expired).unwrap().is_none());
+        assert!(!cache.inner.read().unwrap().ssd_block_exists(&expired));
+        assert!(cache.remaining_ttl(&live).unwrap().is_some());
+        assert_eq!(cache.get(&live).unwrap(), Some(vec![42]));
+        let values = cache.get_shared_batch(&keys).unwrap();
+        assert!(values[0].is_none());
+        assert_eq!(values[1].as_deref(), Some(&[42][..]));
+    }
+
+    #[test]
+    fn ttl_recovery_restores_ssd_deadlines_and_drops_expired_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let expired = CacheKey::string(1, "offline-expired");
+        let live = CacheKey::string(1, "timed");
+        let legacy = CacheKey::string(1, "without-ttl");
+        let now = unix_epoch_millis();
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            let mut inner = cache.inner.write().unwrap();
+            for (key, deadline) in [
+                (&expired, Some(now.saturating_sub(1))),
+                (&live, Some(now + 120_000)),
+                (&legacy, None),
+            ] {
+                let block = frame_cache_block_with_expiry(1, CACHE_CODEC_RAW, &[42], deadline);
+                let len = block.len() as u64;
+                inner.write_ssd_block(key, block).unwrap();
+                inner.append_disk_manifest_put(key, len).unwrap();
+            }
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        let report = cache.recover_persistent_tiers().unwrap();
+        assert_eq!(report.recovered_files, 2);
+        assert!(cache.get(&expired).unwrap().is_none());
+        assert!(cache.remaining_ttl(&live).unwrap().is_some_and(|ttl| !ttl.is_zero()));
+        assert_eq!(cache.get(&live).unwrap(), Some(vec![42]));
+        assert_eq!(cache.remaining_ttl(&legacy).unwrap(), None);
+        assert_eq!(cache.get(&legacy).unwrap(), Some(vec![42]));
+    }
+
+    #[cfg(not(feature = "rocksdb-ssd"))]
+    #[test]
+    fn ttl_recovery_retains_default_deadlines_for_file_backed_batch_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let keys = [CacheKey::string(1, "batch-left"), CacheKey::string(1, "batch-right")];
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            cache.set_default_ttl(Duration::from_secs(120));
+            let entries = keys.iter().cloned().map(|key| (key, vec![42])).collect();
+            assert_eq!(cache.put_batch(entries).unwrap(), keys.len());
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, keys.len() as u64);
+        for key in &keys {
+            assert!(cache.remaining_ttl(key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO));
+            assert_eq!(cache.get(key).unwrap(), Some(vec![42]));
+        }
+    }
+
+    #[cfg(not(feature = "rocksdb-ssd"))]
+    #[test]
+    fn ttl_recovery_keeps_remaining_deadline_after_ssd_demotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let key = CacheKey::string(1, "demoted-ttl");
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            let mut inner = cache.inner.write().unwrap();
+            inner.ttl_in_use = true;
+            inner.set_entry_expiry(&key, 120_000, CoarseClock::now_millis());
+            assert!(inner.put_ssd_bypass_if_absent(&key, &[42]));
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 1);
+        assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO));
+        assert_eq!(cache.get(&key).unwrap(), Some(vec![42]));
+    }
+
+    #[test]
     fn refresh_ttl_changes_expiry_without_rewriting_or_reviving_entries() {
         verify_refresh(1 << 20, 0);
         verify_refresh(0, 8 << 20);
@@ -15914,6 +16055,22 @@ mod refresh_ttl_tests {
         cache.put(key.clone(), vec![42]).unwrap();
         assert!(cache.refresh_ttl(&key, Duration::from_nanos(1)).unwrap());
         assert!(cache.inner.read().unwrap().expiries.contains_key(&key));
+    }
+
+    #[test]
+    fn submillisecond_ttl_writes_set_an_expiry() {
+        let cache = MultiLayerCache::try_with_options(CacheOptions::new(1 << 20, 0, 0)).unwrap();
+        assert_eq!(ttl_duration_millis(Duration::ZERO), 0);
+        assert_eq!(ttl_duration_millis(Duration::MAX), u64::MAX);
+        let explicit = CacheKey::string(1, "explicit-ttl");
+        let default = CacheKey::string(1, "default-ttl");
+        let ttl = Duration::from_nanos(1);
+        cache.put_with_ttl(explicit.clone(), vec![42], ttl).unwrap();
+        cache.set_default_ttl(ttl);
+        cache.put(default.clone(), vec![42]).unwrap();
+        let inner = cache.inner.read().unwrap();
+        assert!(inner.expiries.contains_key(&explicit));
+        assert!(inner.expiries.contains_key(&default));
     }
 
     #[test]
