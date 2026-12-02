@@ -1963,6 +1963,7 @@ struct CacheInner {
     /// ownership without opening the cache-wide lock.
     pin_registry: Arc<CachePinRegistry>,
     memory_order: CacheKeyOrder,
+    memory_two_queue: Option<ReplacementTwoQueue>,
     pmem_order: CacheKeyOrder,
     async_writeback_queue: VecDeque<CacheWritebackJob>,
     /// Key to the sequence number of its queued job.
@@ -3711,6 +3712,7 @@ impl MultiLayerCache {
                 pin_registry: Arc::clone(&pin_registry),
                 cold_eviction_share_pct: COLD_EVICTION_SHARE_PCT_DEFAULT,
                 memory_order: CacheKeyOrder::new(),
+                memory_two_queue: None,
                 pmem_order: CacheKeyOrder::new(),
                 async_writeback_queue: VecDeque::new(),
                 async_writeback_positions: AHashMap::new(),
@@ -4316,11 +4318,35 @@ impl MultiLayerCache {
     pub fn set_replacement_policy_for_tier(&self, tier: CacheTier, policy: CacheReplacementPolicy) {
         let mut inner = self.inner.write().expect("cache lock poisoned");
         match tier {
-            CacheTier::Memory => inner.memory_replacement_policy = policy,
+            CacheTier::Memory => {
+                inner.memory_two_queue = None;
+                inner.memory_replacement_policy = policy;
+            }
             CacheTier::Pmem => inner.pmem_replacement_policy = policy,
             CacheTier::Ssd => inner.ssd_replacement_policy = policy,
             CacheTier::Reject => {}
         }
+    }
+
+    /// Select explicit hot, warm, and cold queues for DRAM eviction.
+    pub fn set_memory_two_queue_policy(
+        &self,
+        hot_percent: usize,
+        cold_percent: usize,
+        refresh_interval: Duration,
+    ) -> Result<(), CacheError> {
+        let mut policy = ReplacementTwoQueue::new(hot_percent, cold_percent)
+            .ok_or_else(|| CacheError::InvalidConfig("invalid two-queue percentages".into()))?;
+        policy.refresh_millis = refresh_interval.as_nanos().div_ceil(1_000_000)
+            .min(u128::from(u64::MAX)) as u64;
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        for key in inner.memory_order.iter_access() {
+            if let Some(shared) = inner.memory_order.shared_handle(key) {
+                policy.insert_shared(shared);
+            }
+        }
+        inner.memory_two_queue = Some(policy);
+        Ok(())
     }
 
     pub fn try_set_replacement_policy_for_tier(
@@ -4333,7 +4359,10 @@ impl MultiLayerCache {
             return Err(CacheError::AlreadyStarted);
         }
         match tier {
-            CacheTier::Memory => inner.memory_replacement_policy = policy,
+            CacheTier::Memory => {
+                inner.memory_two_queue = None;
+                inner.memory_replacement_policy = policy;
+            }
             CacheTier::Pmem => inner.pmem_replacement_policy = policy,
             CacheTier::Ssd => inner.ssd_replacement_policy = policy,
             CacheTier::Reject => return Err(CacheError::UnsupportedTier(tier)),
@@ -9766,7 +9795,7 @@ impl MultiLayerCache {
         if enabled {
             inner.clear_resident();
             inner.clear_pmem_resident();
-            inner.memory_order.clear();
+            inner.clear_memory_order();
             inner.pmem_order.clear();
             inner.memory_bytes = 0;
             inner.pmem_bytes = 0;
@@ -13761,7 +13790,10 @@ impl CacheInner {
                 + pmem_order_keys
                 + disk_order_keys,
             metadata_bytes,
-            order_bytes: memory_order_structure + pmem_order_structure + disk_order_structure,
+            order_bytes: memory_order_structure
+                + pmem_order_structure
+                + disk_order_structure
+                + self.memory_two_queue.as_ref().map_or(0, ReplacementTwoQueue::structure_bytes),
             table_bytes,
             writeback_bytes,
             sketch_bytes,
@@ -14559,7 +14591,7 @@ impl CacheInner {
                     self.pin_registry
                         .record_removed_bytes_if_pinned(key, value.len());
                 }
-                self.memory_order.remove(key);
+                self.remove_memory_order_key(key);
             }
             CacheTier::Pmem => {
                 if let Some(value) = self.take_pmem_resident(key) {
@@ -14865,7 +14897,7 @@ impl MultiLayerCache {
         }
         let _ = inner.delete_ssd_blocks(&disk_delete_keys);
         for key in &slot_keys {
-            inner.memory_order.remove(key);
+            inner.remove_memory_order_key(key);
             inner.pmem_order.remove(key);
             inner.disk_order.remove(key);
         }
@@ -14949,7 +14981,7 @@ impl MultiLayerCache {
         }
         let _ = inner.delete_ssd_blocks(&disk_delete_keys);
         for key in &segment_keys {
-            inner.memory_order.remove(key);
+            inner.remove_memory_order_key(key);
             inner.pmem_order.remove(key);
             inner.disk_order.remove(key);
         }
@@ -15972,5 +16004,67 @@ mod refresh_ttl_tests {
         assert!(!cache.refresh_ttl(&key, Duration::from_secs(5)).unwrap());
         assert!(matches!(cache.remaining_ttl(&key), Err(CacheError::NotFound)));
         assert!(!cache.peek(&key));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn two_queue_dram_tracks_public_reads_removals_and_evictions() {
+    let cache = MultiLayerCache::try_with_options(CacheOptions {
+        dram_capacity: 7 * 64,
+        pmem_capacity: 0,
+        ssd_capacity: 0,
+        ..CacheOptions::default()
+    })
+    .unwrap();
+    cache.set_memory_two_queue_policy(35, 30, Duration::ZERO).unwrap();
+    let keys: Vec<_> = (0..7)
+        .map(|index| CacheKey::string(0, &index.to_string()))
+        .collect();
+    for key in &keys[..6] {
+        cache.put(key.clone(), vec![42; 64]).unwrap();
+    }
+    for index in [4, 1, 2, 1, 3] {
+        assert!(cache.get(&keys[index]).unwrap().is_some());
+    }
+    cache.put(keys[6].clone(), vec![42; 64]).unwrap();
+    {
+        let inner = cache.inner.read().unwrap();
+        assert!(inner.memory_two_queue.as_ref().unwrap().eviction_order()
+            .eq([0, 2, 5, 4, 6, 1, 3].into_iter().map(|index| &keys[index])));
+    }
+    cache.set_capacity_for_tier(CacheTier::Memory, 6 * 64);
+    assert!(!cache.peek(&keys[0]));
+    assert!(cache.peek(&keys[2]));
+}
+
+#[cfg(test)]
+#[test]
+fn two_queue_dram_prefers_expired_entries_without_evicting_pins() {
+    let cache = MultiLayerCache::try_with_options(CacheOptions {
+        dram_capacity: 3 * 64,
+        pmem_capacity: 0,
+        ssd_capacity: 0,
+        ..CacheOptions::default()
+    })
+    .unwrap();
+    cache.set_memory_two_queue_policy(100, 0, Duration::ZERO).unwrap();
+    let live = CacheKey::string(0, "live");
+    let pinned = CacheKey::string(0, "pinned");
+    let expired = CacheKey::string(0, "expired");
+    for key in [&live, &pinned, &expired] {
+        cache.put(key.clone(), vec![42; 64]).unwrap();
+    }
+    cache.pin(pinned.clone());
+    {
+        let mut inner = cache.inner.write().unwrap();
+        inner.ttl_in_use = true;
+        for key in [&pinned, &expired] {
+            let shared = inner.shared_key(key);
+            inner.expiries.insert(shared, 0);
+        }
+        let (victim, reason, _) = inner.select_memory_eviction_victim().unwrap();
+        assert_eq!(victim, expired);
+        assert_eq!(reason, EvictionReason::Expired);
     }
 }
