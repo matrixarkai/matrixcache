@@ -4342,7 +4342,7 @@ impl MultiLayerCache {
         let mut inner = self.inner.write().expect("cache lock poisoned");
         for key in inner.memory_order.iter_access() {
             if let Some(shared) = inner.memory_order.shared_handle(key) {
-                policy.insert_shared(shared);
+                policy.insert_new_shared(shared);
             }
         }
         inner.memory_two_queue = Some(policy);
@@ -4971,6 +4971,9 @@ impl MultiLayerCache {
                         );
                         Some((value, CacheReadTier::Pmem, Some(outcome)))
                     }
+                } else if !inner.ssd_store.holds_blocks() {
+                    inner.record_shared_read_miss(started);
+                    return Ok(None);
                 } else {
                     None
                 }
@@ -5136,13 +5139,7 @@ impl MultiLayerCache {
             }
             None => {
                 let inner = self.inner.read().expect("cache lock poisoned");
-                inner.read_counters.misses.fetch_add(1, Ordering::Relaxed);
-                inner
-                    .read_counters
-                    .shared_buffer_misses
-                    .fetch_add(1, Ordering::Relaxed);
-                inner.record_get_latency(started);
-                inner.record_read_through_latency(started);
+                inner.record_shared_read_miss(started);
                 Ok(None)
             }
         }
@@ -13073,6 +13070,19 @@ impl ShardedMultiLayerCache {
             .unwrap_or(COLD_EVICTION_SHARE_PCT_DEFAULT)
     }
 
+    /// Select explicit hot, warm, and cold DRAM queues on every shard.
+    pub fn set_memory_two_queue_policy(
+        &self,
+        hot_percent: usize,
+        cold_percent: usize,
+        refresh_interval: Duration,
+    ) -> Result<(), CacheError> {
+        for shard in self.shards.iter() {
+            shard.set_memory_two_queue_policy(hot_percent, cold_percent, refresh_interval)?;
+        }
+        Ok(())
+    }
+
     /// Turns the admission filter on or off, on every shard.
     ///
     /// Each shard keeps its own frequency sketch, because each decides its own
@@ -16067,4 +16077,17 @@ fn two_queue_dram_prefers_expired_entries_without_evicting_pins() {
         assert_eq!(victim, expired);
         assert_eq!(reason, EvictionReason::Expired);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn two_queue_sharded_configuration_reaches_every_dram_tier() {
+    let cache = ShardedMultiLayerCache::with_options(CacheOptions::new(16 << 20, 0, 0), 4);
+    assert!(cache.set_memory_two_queue_policy(60, 40, Duration::ZERO).is_err());
+    assert!(cache.shards.iter().all(|shard| shard.inner.read().unwrap().memory_two_queue.is_none()));
+    cache.set_memory_two_queue_policy(35, 30, Duration::from_secs(60)).unwrap();
+    assert!(cache.shards.iter().all(|shard| {
+        shard.inner.read().unwrap().memory_two_queue.as_ref()
+            .is_some_and(|policy| policy.refresh_millis == 60_000)
+    }));
 }
