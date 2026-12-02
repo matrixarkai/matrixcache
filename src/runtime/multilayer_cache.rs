@@ -3988,7 +3988,10 @@ impl MultiLayerCache {
         if !inner.has_live_ttl_entry(key, now) {
             return Ok(false);
         }
-        let ttl_millis = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
+        let ttl_millis = ttl
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(u128::from(u64::MAX)) as u64;
         inner.ttl_in_use |= ttl_millis != 0;
         inner.set_entry_expiry(key, ttl_millis, now);
         Ok(true)
@@ -15857,6 +15860,21 @@ mod refresh_ttl_tests {
     }
 
     #[test]
+    fn submillisecond_refresh_sets_an_expiry() {
+        let cache = MultiLayerCache::try_with_options(CacheOptions {
+            dram_capacity: 1 << 20,
+            pmem_capacity: 0,
+            ssd_capacity: 0,
+            ..CacheOptions::default()
+        })
+        .unwrap();
+        let key = CacheKey::string(1, "submillisecond-expiry");
+        cache.put(key.clone(), vec![42]).unwrap();
+        assert!(cache.refresh_ttl(&key, Duration::from_nanos(1)).unwrap());
+        assert!(cache.inner.read().unwrap().expiries.contains_key(&key));
+    }
+
+    #[test]
     fn queued_ssd_promotion_observes_the_refreshed_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::try_with_options(CacheOptions {
@@ -15882,6 +15900,40 @@ mod refresh_ttl_tests {
         let report = cache.drain_async_promotions(1).unwrap();
         assert_eq!((report.drained, report.promoted, report.skipped), (1, 0, 1));
         assert!(cache.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_ssd_promotion_keeps_the_refreshed_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::try_with_options(CacheOptions {
+            dram_capacity: 0,
+            pmem_capacity: 0,
+            ssd_capacity: 8 << 20,
+            ssd_paths: vec![dir.path().to_owned()],
+            ..CacheOptions::default()
+        })
+        .unwrap();
+        let key = CacheKey::string(1, "concurrent-promotion-expiry");
+        cache.put(key.clone(), vec![42; 128]).unwrap();
+        cache.set_capacity_for_tier(CacheTier::Memory, 1 << 20);
+        cache.async_promotion_queue.lock().unwrap().max_entries = 8;
+        assert_eq!(cache.get_with_tier(&key).unwrap().unwrap().tier, CacheReadTier::Ssd);
+
+        let start = std::sync::Barrier::new(2);
+        let ttl = Duration::from_secs(120);
+        std::thread::scope(|scope| {
+            let promotion = scope.spawn(|| {
+                start.wait();
+                cache.drain_async_promotions(1).unwrap()
+            });
+            start.wait();
+            assert!(cache.refresh_ttl(&key, ttl).unwrap());
+            assert_eq!(promotion.join().unwrap().promoted, 1);
+        });
+
+        let remaining = cache.remaining_ttl(&key).unwrap().unwrap();
+        assert!(remaining > Duration::ZERO && remaining <= ttl);
+        assert_eq!(cache.get_with_tier(&key).unwrap().unwrap().tier, CacheReadTier::Memory);
     }
 
     fn verify_refresh(memory_bytes: usize, ssd_bytes: usize) {
