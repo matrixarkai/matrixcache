@@ -4002,6 +4002,76 @@ impl MultiLayerCache {
         Ok(true)
     }
 
+    /// Refresh the lifetime of a live SSD entry and persist the deadline with
+    /// its encoded block. Zero clears the deadline. The backing store may
+    /// rewrite the block, but the payload is neither decoded nor recompressed.
+    /// An older persistent PMEM replica is discarded so it cannot restore a
+    /// superseded deadline. A resident PMEM copy remains readable in-process.
+    pub fn refresh_ssd_ttl(&self, key: &CacheKey, ttl: Duration) -> Result<bool, CacheError> {
+        self.refresh_persistent_ttl_inner(key, ttl, false)
+    }
+
+    /// Persist the new deadline for a live entry in MatrixCache's SSD or
+    /// file-backed PMEM tier. A zero duration clears the deadline. If both
+    /// copies exist, the SSD copy is retained as the persistent source.
+    pub fn refresh_persistent_ttl(&self, key: &CacheKey, ttl: Duration) -> Result<bool, CacheError> {
+        self.refresh_persistent_ttl_inner(key, ttl, true)
+    }
+
+    fn refresh_persistent_ttl_inner(
+        &self,
+        key: &CacheKey,
+        ttl: Duration,
+        include_pmem: bool,
+    ) -> Result<bool, CacheError> {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        if !inner.started {
+            return Err(CacheError::Stopped);
+        }
+        let now = CoarseClock::now_millis();
+        if inner.entry_expired(key, now) {
+            return Ok(false);
+        }
+        let ttl_millis = ttl_duration_millis(ttl);
+        let deadline = ssd_write_deadline(ttl_millis);
+        if let Some(old_len) = inner.disk_index.get(key).copied() {
+            if matches!(inner.ssd_store, SsdTierStore::External { .. }) {
+                return Err(CacheError::UnsupportedTier(CacheTier::Ssd));
+            }
+            let Some(block) = inner.read_ssd_block(key)? else {
+                return Ok(false);
+            };
+            if cache_block_expiry(&block)? != deadline {
+                let block = reframe_ssd_block_expiry(block, deadline)?;
+                let block_len = block.len() as u64;
+                let new_size = inner.ssd_bytes.saturating_sub(old_len).saturating_add(block_len);
+                if new_size > inner.ssd_capacity_bytes as u64
+                    || block_len > inner.tiering_policy.max_ssd_block_bytes as u64
+                {
+                    return Err(CacheError::CapacityExceeded);
+                }
+                // Remove an older persistent replica first so it cannot
+                // restore the previous deadline after an interrupted refresh.
+                inner.persist_pmem_delete_with_sync(key, true)?;
+                inner.write_ssd_block(key, block)?;
+                let shared = inner.shared_key(key);
+                inner.insert_disk_index(shared, block_len);
+                inner.ssd_bytes = new_size;
+                inner.stats.disk_bytes = new_size;
+            }
+        } else if include_pmem && inner.has_pmem_tier() {
+            let Some(value) = inner.pmem_value(key) else {
+                return Ok(false);
+            };
+            inner.persist_pmem_put_with_deadline(key, value, deadline)?;
+        } else {
+            return Ok(false);
+        }
+        inner.ttl_in_use |= ttl_millis != 0;
+        inner.set_entry_expiry(key, ttl_millis, now);
+        Ok(true)
+    }
+
     /// Remaining lifetime of a live entry. Returns `None` for an entry with no
     /// expiry and `CacheError::NotFound` for a missing or expired key.
     pub fn remaining_ttl(&self, key: &CacheKey) -> Result<Option<Duration>, CacheError> {
@@ -12821,6 +12891,16 @@ impl ShardedMultiLayerCache {
         self.shard_for_key(key).refresh_ttl(key, ttl)
     }
 
+    /// Persist a refreshed SSD deadline on the shard that owns the key.
+    pub fn refresh_ssd_ttl(&self, key: &CacheKey, ttl: Duration) -> Result<bool, CacheError> {
+        self.shard_for_key(key).refresh_ssd_ttl(key, ttl)
+    }
+
+    /// Persist a refreshed deadline on the shard that owns the key.
+    pub fn refresh_persistent_ttl(&self, key: &CacheKey, ttl: Duration) -> Result<bool, CacheError> {
+        self.shard_for_key(key).refresh_persistent_ttl(key, ttl)
+    }
+
     /// Remaining lifetime of a live entry on its owning shard.
     pub fn remaining_ttl(&self, key: &CacheKey) -> Result<Option<Duration>, CacheError> {
         self.shard_for_key(key).remaining_ttl(key)
@@ -13928,6 +14008,7 @@ impl CacheInner {
         }
         let request = request.unwrap_or_else(|| self.default_request(key, value.len()));
         let decision = self.tiering_policy.decide(&request);
+        let deadline = ssd_write_deadline(ttl_millis);
         let ssd_enabled = self.ssd_capacity_bytes > 0 || self.ssd_instance_only;
         let admit_ssd = ssd_enabled
             && (decision.admit_ssd
@@ -13966,6 +14047,7 @@ impl CacheInner {
                 request.hotness,
                 decision.reason,
             );
+            self.apply_put_ttl_override(key, ttl_millis);
             if !self.put_memory_shared(key, Arc::clone(&value))
                 && matches!(
                     self.tiering_policy.data_placement,
@@ -13981,7 +14063,9 @@ impl CacheInner {
                     request.hotness,
                     CacheAdmissionReason::PersistentMemory,
                 );
-                pmem_admitted_via_memory_fallback = self.put_pmem_shared(key, Arc::clone(&value));
+                self.apply_put_ttl_override(key, ttl_millis);
+                pmem_admitted_via_memory_fallback =
+                    self.put_pmem_shared_with_deadline(key, Arc::clone(&value), true, deadline);
             }
         } else if !self.ssd_instance_only {
             self.stats.memory_admission_rejected += 1;
@@ -14006,7 +14090,8 @@ impl CacheInner {
                 request.hotness,
                 decision.reason,
             );
-            let _ = self.put_pmem_shared(key, Arc::clone(&value));
+            self.apply_put_ttl_override(key, ttl_millis);
+            let _ = self.put_pmem_shared_with_deadline(key, Arc::clone(&value), true, deadline);
         } else if !self.ssd_instance_only {
             self.stats.pmem_admission_rejected =
                 self.stats.pmem_admission_rejected.saturating_add(1);
@@ -14053,7 +14138,6 @@ impl CacheInner {
         // allocating and copying the payload into its encoded block.
         let raw_framing = matches!(self.block_options.compression, CacheCompression::None)
             || value.len() < self.block_options.min_compress_bytes;
-        let deadline = ssd_write_deadline(ttl_millis);
         if raw_framing {
             let header_len = if deadline.is_some() { CACHE_EXPIRY_HEADER_LEN } else { CACHE_HEADER_LEN };
             let block_len = value.len().saturating_add(header_len);
@@ -14142,6 +14226,7 @@ impl CacheInner {
         let mut inserted = 0usize;
 
         for (key, value, logical_size) in entries {
+            let deadline = ssd_write_deadline(self.default_ttl_millis);
             // A later rejected entry must not leave an earlier value staged.
             if let Some(position) = staged_ssd_positions.remove(&key) {
                 let removed = staged_ssd.swap_remove(position);
@@ -14198,7 +14283,8 @@ impl CacheInner {
                         request.hotness,
                         CacheAdmissionReason::PersistentMemory,
                     );
-                    pmem_admitted_via_memory_fallback = self.put_pmem_shared(&key, Arc::clone(&value));
+                    pmem_admitted_via_memory_fallback =
+                        self.put_pmem_shared_with_deadline(&key, Arc::clone(&value), true, deadline);
                 }
             } else if !self.ssd_instance_only {
                 self.stats.memory_admission_rejected =
@@ -14215,7 +14301,7 @@ impl CacheInner {
                     request.hotness,
                     decision.reason,
                 );
-                let _ = self.put_pmem_shared(&key, Arc::clone(&value));
+                let _ = self.put_pmem_shared_with_deadline(&key, Arc::clone(&value), true, deadline);
             } else if !self.ssd_instance_only {
                 self.stats.pmem_admission_rejected =
                     self.stats.pmem_admission_rejected.saturating_add(1);
@@ -14255,7 +14341,6 @@ impl CacheInner {
                 self.stats.ssd_write_through_admissions =
                     self.stats.ssd_write_through_admissions.saturating_add(1);
             }
-            let deadline = ssd_write_deadline(self.default_ttl_millis);
             let block = encode_cache_block_with_expiry(&value, self.block_options, deadline)?;
             let compressed = is_encoded_compressed_block(&block);
             let block_len = block.len();
@@ -15912,6 +15997,157 @@ impl Default for MultiLayerCache {
 #[cfg(test)]
 mod refresh_ttl_tests {
     use super::*;
+
+    #[test]
+    fn ttl_recovery_keeps_pmem_refresh_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 8 << 20, 0).with_pmem_paths([dir.path().to_owned()]);
+        let added = CacheKey::string(1, "pmem-expiry-added");
+        let cleared = CacheKey::string(1, "pmem-expiry-cleared");
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            cache.put(added.clone(), vec![42]).unwrap();
+            cache.put_with_ttl(cleared.clone(), vec![43], Duration::from_secs(10)).unwrap();
+            assert!(cache.refresh_persistent_ttl(&added, Duration::from_secs(120)).unwrap());
+            assert!(cache.refresh_persistent_ttl(&cleared, Duration::ZERO).unwrap());
+            let inner = cache.inner.read().unwrap();
+            assert!(!inner.pmem_path_for_manifest_block(&added, false).unwrap().exists());
+            assert!(!inner.pmem_path_for_manifest_block(&cleared, true).unwrap().exists());
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 2);
+        assert!(matches!(cache.remaining_ttl(&added), Ok(Some(ttl)) if ttl > Duration::from_secs(10)));
+        assert_eq!(cache.remaining_ttl(&cleared).unwrap(), None);
+        assert_eq!(cache.get(&added).unwrap(), Some(vec![42]));
+        assert_eq!(cache.get(&cleared).unwrap(), Some(vec![43]));
+    }
+
+    #[test]
+    fn ttl_recovery_does_not_use_a_stale_pmem_copy_after_ssd_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 8 << 20, 8 << 20)
+            .with_pmem_paths([dir.path().join("pmem")])
+            .with_ssd_paths([dir.path().join("ssd")])
+            .with_ssd_write_through(true);
+        let shortened = CacheKey::string(1, "mirror-shortened");
+        let cleared = CacheKey::string(1, "mirror-cleared");
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            for key in [&shortened, &cleared] {
+                cache.put_with_ttl(key.clone(), vec![42], Duration::from_secs(120)).unwrap();
+                assert_eq!(cache.peek_tier(key), Some(CacheReadTier::Pmem));
+            }
+            assert!(cache.refresh_ssd_ttl(&shortened, Duration::from_millis(20)).unwrap());
+            assert!(cache.refresh_ssd_ttl(&cleared, Duration::ZERO).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        cache.recover_persistent_tiers().unwrap();
+        assert!(cache.get(&shortened).unwrap().is_none());
+        assert_eq!(cache.remaining_ttl(&cleared).unwrap(), None);
+        assert_eq!(cache.get(&cleared).unwrap(), Some(vec![42]));
+    }
+
+    #[test]
+    fn ttl_recovery_does_not_resurrect_a_write_through_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 8 << 20, 8 << 20)
+            .with_pmem_paths([dir.path().join("pmem")])
+            .with_ssd_paths([dir.path().join("ssd")])
+            .with_ssd_write_through(true);
+        let key = CacheKey::string(1, "mirrored-ttl");
+        let deadline;
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            cache.put_with_ttl(key.clone(), vec![42], Duration::from_secs(1)).unwrap();
+            let inner = cache.inner.read().unwrap();
+            let pmem = fs::read(inner.pmem_path_for_manifest_block(&key, true).unwrap()).unwrap();
+            let ssd = inner.read_ssd_block(&key).unwrap().unwrap();
+            deadline = cache_block_expiry(&pmem).unwrap().unwrap();
+            assert_eq!(cache_block_expiry(&ssd).unwrap(), Some(deadline));
+        }
+        std::thread::sleep(Duration::from_millis(deadline.saturating_sub(unix_epoch_millis()) + 10));
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 0);
+        assert!(matches!(cache.remaining_ttl(&key), Err(CacheError::NotFound)));
+        assert!(cache.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn ttl_recovery_keeps_explicit_pmem_writes_and_clears_overridden_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 8 << 20, 0).with_pmem_paths([dir.path().to_owned()]);
+        let timed = CacheKey::string(1, "pmem-timed-put");
+        let cleared = CacheKey::string(1, "pmem-cleared-put");
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            cache.set_default_ttl(Duration::from_secs(10));
+            cache.put_with_ttl(timed.clone(), vec![42], Duration::from_secs(120)).unwrap();
+            cache.put(cleared.clone(), vec![1]).unwrap();
+            cache.put_with_ttl(cleared.clone(), vec![43], Duration::ZERO).unwrap();
+            assert_eq!(cache.peek_tier(&timed), Some(CacheReadTier::Pmem));
+            assert_eq!(cache.peek_tier(&cleared), Some(CacheReadTier::Pmem));
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 2);
+        assert!(matches!(cache.remaining_ttl(&timed), Ok(Some(ttl)) if ttl > Duration::from_secs(10)));
+        assert_eq!(cache.remaining_ttl(&cleared).unwrap(), None);
+        assert_eq!(cache.get(&timed).unwrap(), Some(vec![42]));
+        assert_eq!(cache.get(&cleared).unwrap(), Some(vec![43]));
+    }
+
+    #[test]
+    fn ttl_recovery_keeps_pmem_deadlines_through_manifest_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 8 << 20, 0).with_pmem_paths([dir.path().to_owned()]);
+        let expired = CacheKey::string(1, "pmem-offline-expired");
+        let live = CacheKey::string(1, "pmem-timed");
+        let legacy = CacheKey::string(1, "pmem-raw");
+        let now = unix_epoch_millis();
+        let raw = frame_cache_block_with_expiry(1, CACHE_CODEC_RAW, &[42], Some(now));
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            let inner = cache.inner.read().unwrap();
+            inner.persist_pmem_put_with_deadline(&expired, &[23], Some(now.saturating_sub(1))).unwrap();
+            inner.persist_pmem_put_with_deadline(&live, &[42], Some(now + 120_000)).unwrap();
+            inner.persist_pmem_put(&legacy, &raw).unwrap();
+            inner.compact_pmem_manifest().unwrap();
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 2);
+        assert!(cache.get(&expired).unwrap().is_none());
+        assert!(cache.remaining_ttl(&live).unwrap().is_some());
+        assert_eq!(cache.get(&live).unwrap(), Some(vec![42]));
+        assert_eq!(cache.remaining_ttl(&legacy).unwrap(), None);
+        assert_eq!(cache.get(&legacy).unwrap(), Some(raw));
+    }
+
+    #[test]
+    fn ttl_recovery_keeps_refreshed_and_cleared_ssd_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let extended = CacheKey::string(1, "extended");
+        let cleared = CacheKey::string(1, "cleared");
+        let added = CacheKey::string(1, "added");
+        {
+            let cache = MultiLayerCache::try_with_options(options.clone()).unwrap();
+            cache.put_with_ttl(extended.clone(), vec![42; 1024], Duration::from_secs(10)).unwrap();
+            cache.put_with_ttl(cleared.clone(), vec![43], Duration::from_secs(10)).unwrap();
+            cache.put(added.clone(), vec![44]).unwrap();
+            assert!(cache.refresh_ssd_ttl(&extended, Duration::from_secs(120)).unwrap());
+            assert!(cache.refresh_ssd_ttl(&cleared, Duration::ZERO).unwrap());
+            assert!(cache.refresh_ssd_ttl(&added, Duration::from_secs(120)).unwrap());
+        }
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        assert_eq!(cache.recover_persistent_tiers().unwrap().recovered_files, 3);
+        for key in [&extended, &added] {
+            assert!(matches!(cache.remaining_ttl(key), Ok(Some(ttl)) if ttl > Duration::from_secs(10)));
+        }
+        assert_eq!(cache.remaining_ttl(&cleared).unwrap(), None);
+        assert_eq!(cache.get(&extended).unwrap(), Some(vec![42; 1024]));
+        assert_eq!(cache.get(&cleared).unwrap(), Some(vec![43]));
+        assert_eq!(cache.get(&added).unwrap(), Some(vec![44]));
+    }
 
     #[test]
     fn ttl_recovery_keeps_default_deadlines_after_async_writeback() {

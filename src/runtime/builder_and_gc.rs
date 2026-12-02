@@ -560,15 +560,57 @@ fn read_ssd_file_expiry(path: &Path) -> Result<Option<u64>, CacheError> {
 }
 
 fn cache_block_expiry(block: &[u8]) -> Result<Option<u64>, CacheError> {
-    if !block.starts_with(CACHE_BLOCK_MAGIC)
-        || block.get(8) != Some(&CACHE_BLOCK_EXPIRY_VERSION)
-    {
+    if !is_timed_cache_block(block) {
         return Ok(None);
     }
     let header_len = cache_block_header_len(block)?;
     let deadline = block[CACHE_HEADER_LEN..header_len].try_into()
         .expect("expiry header has a wall-clock deadline");
-    Ok(Some(u64::from_le_bytes(deadline)))
+    let deadline = u64::from_le_bytes(deadline);
+    Ok((deadline != 0).then_some(deadline))
+}
+
+fn is_timed_cache_block(block: &[u8]) -> bool {
+    block.get(8) == Some(&CACHE_BLOCK_EXPIRY_VERSION) && block.starts_with(CACHE_BLOCK_MAGIC)
+}
+
+fn reframe_ssd_block_expiry(mut block: Vec<u8>, deadline: Option<u64>) -> Result<Vec<u8>, CacheError> {
+    if !block.starts_with(CACHE_BLOCK_MAGIC) {
+        return Ok(frame_cache_block_with_expiry(block.len(), CACHE_CODEC_RAW, &block, deadline));
+    }
+    let header_len = cache_block_header_len(&block)?;
+    let bytes = deadline.unwrap_or_default().to_le_bytes();
+    if header_len == CACHE_EXPIRY_HEADER_LEN {
+        block[CACHE_HEADER_LEN..header_len].copy_from_slice(&bytes);
+    } else {
+        block[8] = CACHE_BLOCK_EXPIRY_VERSION;
+        drop(block.splice(CACHE_HEADER_LEN..CACHE_HEADER_LEN, bytes));
+    }
+    Ok(block)
+}
+
+#[derive(Clone, Copy)]
+struct PmemManifestBlock {
+    len: u64,
+    timed: bool,
+}
+
+impl PmemManifestBlock {
+    fn decode_line(line: &str) -> Option<(CacheKey, Self)> {
+        let (record, timed) = if let Some(body) = line.strip_prefix("pmt1\t") {
+            (CacheManifestRecord::decode_line(&format!("v1\t{body}"))?, true)
+        } else {
+            (CacheManifestRecord::decode_line(line)?, false)
+        };
+        Some((record.key(), Self { len: record.block_len, timed }))
+    }
+
+    fn encode(self, key: &CacheKey) -> String {
+        if !self.timed {
+            return manifest_line_for_key(key, self.len);
+        }
+        manifest_line("pmt1", key.shard_id, &key.record_key, &key.namespace, &key.selector, Some(self.len))
+    }
 }
 
 fn encode_cache_block(value: &[u8], options: CacheBlockOptions) -> Result<Vec<u8>, CacheError> {
@@ -1014,7 +1056,7 @@ impl CacheInner {
         let store_key = Self::inline_ssd_store_key(key);
         match self.ssd_store.with_read_value(
             Self::inline_ssd_store_key_str(&store_key), fill_cache, |bytes| {
-                if self.unindexed_timed_ssd_block(key, bytes)? {
+                if self.unindexed_timed_ssd_block(key, bytes) {
                     return Err(CacheError::NotFound);
                 }
                 capture(bytes)
@@ -1023,7 +1065,7 @@ impl CacheInner {
             Ok(probe) => Ok(Some(probe)),
             Err(CacheError::NotFound) if !self.legacy_block_files_possible() => Ok(None),
             Err(CacheError::NotFound) => match fs::read(self.disk_path(key)) {
-                Ok(block) if !self.unindexed_timed_ssd_block(key, &block)? => {
+                Ok(block) if !self.unindexed_timed_ssd_block(key, &block) => {
                     Ok(Some(SsdReadProbe::Encoded(block)))
                 }
                 Ok(_) => Ok(None),
@@ -1034,9 +1076,9 @@ impl CacheInner {
         }
     }
 
-    fn unindexed_timed_ssd_block(&self, key: &CacheKey, block: &[u8]) -> Result<bool, CacheError> {
+    fn unindexed_timed_ssd_block(&self, key: &CacheKey, block: &[u8]) -> bool {
         // Wait for recovery to install the deadline before a read can refill DRAM.
-        Ok(cache_block_expiry(block)?.is_some() && !self.disk_index.contains_key(key))
+        is_timed_cache_block(block) && !self.disk_index.contains_key(key)
     }
 
     fn read_ssd_block(&self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
@@ -1052,11 +1094,11 @@ impl CacheInner {
             .ssd_store
             .get_owned_with_cache_fill(Self::inline_ssd_store_key_str(&store_key), fill_cache)
         {
-            Ok(block) if !self.unindexed_timed_ssd_block(key, &block)? => Ok(Some(block)),
+            Ok(block) if !self.unindexed_timed_ssd_block(key, &block) => Ok(Some(block)),
             Ok(_) => Ok(None),
             Err(CacheError::NotFound) if !self.legacy_block_files_possible() => Ok(None),
             Err(CacheError::NotFound) => match fs::read(self.disk_path(key)) {
-                Ok(block) if !self.unindexed_timed_ssd_block(key, &block)? => Ok(Some(block)),
+                Ok(block) if !self.unindexed_timed_ssd_block(key, &block) => Ok(Some(block)),
                 Ok(_) => Ok(None),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(err) => Err(CacheError::Io(err)),
@@ -1096,7 +1138,7 @@ impl CacheInner {
         let mut blocks = self.ssd_store.get_unique_batch_with_cache_fill(&store_keys, fill_cache)?;
         for (block, key) in blocks.iter_mut().zip(keys) {
             if let Some(bytes) = block {
-                if self.unindexed_timed_ssd_block(key, bytes)? {
+                if self.unindexed_timed_ssd_block(key, bytes) {
                     *block = None;
                 }
             }
@@ -1109,7 +1151,7 @@ impl CacheInner {
                 continue;
             }
             match fs::read(self.disk_path(key)) {
-                Ok(legacy_block) if !self.unindexed_timed_ssd_block(key, &legacy_block)? => {
+                Ok(legacy_block) if !self.unindexed_timed_ssd_block(key, &legacy_block) => {
                     *block = Some(legacy_block);
                 }
                 Ok(_) => {}
@@ -1156,9 +1198,7 @@ impl CacheInner {
 
     #[cfg(not(feature = "rocksdb-ssd"))]
     fn note_expiring_ssd_files(&self, block: &[u8]) -> Result<(), CacheError> {
-        if !block.starts_with(CACHE_BLOCK_MAGIC)
-            || block.get(8) != Some(&CACHE_BLOCK_EXPIRY_VERSION)
-        {
+        if !is_timed_cache_block(block) {
             return Ok(());
         }
         let marker = self.disk_dir.join(".expiring-cache-blocks");
@@ -1443,6 +1483,12 @@ impl CacheInner {
         Some(dir.join(format!("{:016x}.bin", pmem_key_hash(key))))
     }
 
+    fn pmem_path_for_manifest_block(&self, key: &CacheKey, timed: bool) -> Option<PathBuf> {
+        self.pmem_block_path_for_key(key).map(|path| {
+            if timed { path.with_extension("ttl") } else { path }
+        })
+    }
+
     fn encode_pmem_delete_line(key: &CacheKey) -> String {
         manifest_line(
             "pmd1",
@@ -1534,10 +1580,28 @@ impl CacheInner {
         Ok(Some(file))
     }
 
+    #[cfg(test)]
     fn persist_pmem_put(&self, key: &CacheKey, value: &[u8]) -> Result<(), CacheError> {
-        let Some(path) = self.pmem_block_path_for_key(key) else {
+        self.persist_pmem_put_with_deadline(key, value, self.pmem_write_deadline(key))
+    }
+
+    fn pmem_write_deadline(&self, key: &CacheKey) -> Option<u64> {
+        self.expiries.get(key)
+            .and_then(|expiry| ssd_write_deadline(expiry.saturating_sub(CoarseClock::now_millis())))
+    }
+
+    fn persist_pmem_put_with_deadline(
+        &self, key: &CacheKey, value: &[u8], deadline: Option<u64>,
+    ) -> Result<(), CacheError> {
+        let timed = deadline.is_some();
+        let Some(path) = self.pmem_path_for_manifest_block(key, timed) else {
             return Ok(());
         };
+        let framed = deadline.map(|deadline| {
+            frame_cache_block_with_expiry(value.len(), CACHE_CODEC_RAW, value, Some(deadline))
+        });
+        let stored = framed.as_deref().unwrap_or(value);
+        let record = PmemManifestBlock { len: stored.len() as u64, timed };
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let tmp = path.with_extension("tmp");
         let durable = self.pmem_block_durability;
@@ -1545,14 +1609,14 @@ impl CacheInner {
             .pmem_value(key)
             .is_some_and(|old| old.as_ref() == value)
         {
-            if let Some(file) = Self::open_matching_pmem_block(&path, value)? {
+            if let Some(file) = Self::open_matching_pmem_block(&path, stored)? {
                 // Keep the durability operations and manifest append: the file
                 // may have been written under a different policy or recovered.
                 if durable {
                     file.sync_all()?;
                     sync_parent_dir(&path)?;
                 }
-                return self.append_pmem_manifest_line(manifest_line_for_key(key, value.len() as u64));
+                return self.commit_pmem_block(key, &path, record);
             }
         }
         creating_the_directory_if_missing(&parent, || {
@@ -1560,17 +1624,40 @@ impl CacheInner {
                 let mut file = File::create(&tmp).map_err(CacheError::Io)?;
                 // Fully qualified: the  import is gated to one backend
                 // and this path is in both.
-                std::io::Write::write_all(&mut file, value).map_err(CacheError::Io)?;
+                std::io::Write::write_all(&mut file, stored).map_err(CacheError::Io)?;
                 file.sync_all().map_err(CacheError::Io)?;
             } else {
-                fs::write(&tmp, value).map_err(CacheError::Io)?;
+                fs::write(&tmp, stored).map_err(CacheError::Io)?;
             }
             fs::rename(&tmp, &path).map_err(CacheError::Io)
         })?;
         if durable {
             sync_parent_dir(&path).map_err(CacheError::Io)?;
         }
-        self.append_pmem_manifest_line(manifest_line_for_key(key, value.len() as u64))
+        self.commit_pmem_block(key, &path, record)
+    }
+
+    fn commit_pmem_block(
+        &self,
+        key: &CacheKey,
+        path: &Path,
+        record: PmemManifestBlock,
+    ) -> Result<(), CacheError> {
+        self.append_pmem_manifest_line(record.encode(key))?;
+        if !record.timed && !self.ttl_in_use {
+            return Ok(());
+        }
+        let previous = path.with_extension(if record.timed { "bin" } else { "ttl" });
+        // Sync the manifest before discarding the other representation. A
+        // crash can then leave an unused block, but not an old deadline.
+        if self.pmem_block_durability {
+            if let Some(manifest) = self.pmem_manifest_path() {
+                fs::OpenOptions::new().write(true).open(&manifest)?.sync_all()?;
+                sync_parent_dir(&manifest)?;
+            }
+        }
+        let _ = fs::remove_file(previous);
+        Ok(())
     }
 
     /// Drop a key from the persistent-memory tier's files.
@@ -1582,17 +1669,28 @@ impl CacheInner {
     /// invalidation on a cache with no persistent-memory tier is the common
     /// case, not a corner of it.
     fn persist_pmem_delete(&self, key: &CacheKey) -> Result<(), CacheError> {
+        self.persist_pmem_delete_with_sync(key, false)
+    }
+
+    fn persist_pmem_delete_with_sync(&self, key: &CacheKey, sync: bool) -> Result<(), CacheError> {
         if !self.has_pmem_tier() {
             return Ok(());
         }
+        let mut removed = false;
         if let Some(path) = self.pmem_block_path_for_key(key) {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                // Recovery skips missing block files. An absent file needs no
-                // additional manifest record, including on repeated deletes.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(CacheError::Io(err)),
+            for version in [&path, &path.with_extension("ttl")] {
+                match fs::remove_file(version) {
+                    Ok(()) => removed = true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(CacheError::Io(err)),
+                }
             }
+            if removed && sync && self.pmem_block_durability {
+                sync_parent_dir(&path)?;
+            }
+        }
+        if !removed {
+            return Ok(());
         }
         self.append_pmem_manifest_line(Self::encode_pmem_delete_line(key))
     }
@@ -1645,12 +1743,12 @@ impl CacheInner {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(report),
             Err(err) => return Err(CacheError::Io(err)),
         };
-        let mut live = HashMap::<CacheKey, u64>::new();
+        let mut live = HashMap::<CacheKey, PmemManifestBlock>::new();
         let reader = std::io::BufReader::new(file);
         for line in std::io::BufRead::lines(reader) {
             let line = line?;
-            if let Some(record) = CacheManifestRecord::decode_line(&line) {
-                live.insert(record.key(), record.block_len);
+            if let Some((key, block)) = PmemManifestBlock::decode_line(&line) {
+                live.insert(key, block);
             } else if let Some(key) = Self::decode_pmem_delete_line(&line) {
                 live.remove(&key);
             } else {
@@ -1660,13 +1758,15 @@ impl CacheInner {
         self.clear_pmem_resident();
         self.pmem_order.clear();
         self.pmem_bytes = 0;
-        for (key, expected_len) in live {
+        let wall_now = unix_epoch_millis();
+        let coarse_now = CoarseClock::now_millis();
+        for (key, block) in live {
             report.scanned_files = report.scanned_files.saturating_add(1);
-            let Some(path) = self.pmem_block_path_for_key(&key) else {
+            let Some(path) = self.pmem_path_for_manifest_block(&key, block.timed) else {
                 report.skipped_files = report.skipped_files.saturating_add(1);
                 continue;
             };
-            let value = match fs::read(path) {
+            let mut value = match fs::read(&path) {
                 Ok(value) => value,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     report.skipped_files = report.skipped_files.saturating_add(1);
@@ -1674,13 +1774,27 @@ impl CacheInner {
                 }
                 Err(err) => return Err(CacheError::Io(err)),
             };
-            if value.len() as u64 != expected_len {
+            if value.len() as u64 != block.len {
                 report.skipped_files = report.skipped_files.saturating_add(1);
                 continue;
             }
+            let expiry = if block.timed { cache_block_expiry(&value)? } else { None };
+            if expiry.is_some_and(|deadline| deadline <= wall_now) {
+                fs::remove_file(path)?;
+                report.skipped_files = report.skipped_files.saturating_add(1);
+                continue;
+            }
+            if block.timed {
+                value = decode_cache_block_owned(value)?;
+            }
+            let value_len = value.len() as u64;
             if self.put_pmem_with_persistence(&key, value, false) {
+                if let Some(deadline) = expiry {
+                    self.ttl_in_use = true;
+                    self.set_entry_expiry(&key, deadline - wall_now, coarse_now);
+                }
                 report.recovered_files = report.recovered_files.saturating_add(1);
-                report.recovered_bytes = report.recovered_bytes.saturating_add(expected_len);
+                report.recovered_bytes = report.recovered_bytes.saturating_add(value_len);
             } else {
                 report.skipped_files = report.skipped_files.saturating_add(1);
             }
@@ -2144,6 +2258,13 @@ impl CacheInner {
     fn forget_expiry(&mut self, key: &CacheKey) {
         if self.ttl_in_use {
             self.expiries.remove(key);
+        }
+    }
+
+    fn apply_put_ttl_override(&mut self, key: &CacheKey, ttl_millis: u64) {
+        if ttl_millis != self.default_ttl_millis {
+            self.ttl_in_use |= ttl_millis != 0;
+            self.set_entry_expiry(key, ttl_millis, CoarseClock::now_millis());
         }
     }
 
@@ -2720,6 +2841,17 @@ impl CacheInner {
         value: Arc<[u8]>,
         persist: bool,
     ) -> bool {
+        let deadline = if persist { self.pmem_write_deadline(key) } else { None };
+        self.put_pmem_shared_with_deadline(key, value, persist, deadline)
+    }
+
+    fn put_pmem_shared_with_deadline(
+        &mut self,
+        key: &CacheKey,
+        value: Arc<[u8]>,
+        persist: bool,
+        deadline: Option<u64>,
+    ) -> bool {
         if !self.retained_payload_admissible(key, &value) {
             self.stats.pmem_admission_rejected = self.stats.pmem_admission_rejected.saturating_add(1);
             return false;
@@ -2731,7 +2863,7 @@ impl CacheInner {
                 self.stats.pmem_admission_rejected.saturating_add(1);
             return false;
         }
-        if persist && self.persist_pmem_put(key, &value).is_err() {
+        if persist && self.persist_pmem_put_with_deadline(key, &value, deadline).is_err() {
             self.stats.pmem_admission_rejected =
                 self.stats.pmem_admission_rejected.saturating_add(1);
             return false;

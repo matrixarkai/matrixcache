@@ -259,11 +259,11 @@ impl CacheInner {
         };
         // The resident map can be incomplete when automatic recovery is off.
         // Derive the durable live set from the log, including this append.
-        let mut live = HashMap::<CacheKey, u64>::new();
+        let mut live = HashMap::<CacheKey, PmemManifestBlock>::new();
         for line in std::io::BufReader::new(File::open(&path)?).lines() {
             let line = line?;
-            if let Some(record) = CacheManifestRecord::decode_line(&line) {
-                live.insert(record.key(), record.block_len);
+            if let Some((key, block)) = PmemManifestBlock::decode_line(&line) {
+                live.insert(key, block);
             } else if let Some(key) = Self::decode_pmem_delete_line(&line) {
                 live.remove(&key);
             } else {
@@ -278,8 +278,8 @@ impl CacheInner {
         let mut retained = 0u64;
         {
             let mut output = std::io::BufWriter::new(File::create(&temporary)?);
-            for (key, length) in &live {
-                if let Some(block_path) = self.pmem_block_path_for_key(key) {
+            for (key, block) in &live {
+                if let Some(block_path) = self.pmem_path_for_manifest_block(key, block.timed) {
                     match fs::metadata(block_path) {
                         Ok(_) => {}
                         // Recovery already skips these entries; do not carry
@@ -288,7 +288,7 @@ impl CacheInner {
                         Err(err) => return Err(err.into()),
                     }
                 }
-                writeln!(output, "{}", manifest_line_for_key(key, *length))?;
+                writeln!(output, "{}", block.encode(key))?;
                 retained = retained.saturating_add(1);
             }
             output.flush()?;
