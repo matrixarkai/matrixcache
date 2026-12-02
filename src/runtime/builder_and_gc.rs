@@ -390,6 +390,11 @@ impl CacheBlockCodec {
                 .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))?;
             self.level = level;
         }
+        // zstd 0.14.4's streaming convenience encoder pledges inputs shorter
+        // than its 128 KiB probe, which records their size in the frame header.
+        if value.len() < 128 * 1024 {
+            self.encoder.set_pledged_src_size(Some(value.len() as u64))?;
+        }
         let needed = zstd::zstd_safe::compress_bound(value.len());
         self.scratch.clear();
         // `reserve` is relative to the LENGTH, which is zero here, so this asks
@@ -434,7 +439,7 @@ impl CacheBlockCodec {
     ///
     /// Having the length means the output is allocated once at exactly the
     /// size it needs. `zstd::stream::decode_all` cannot do that: the frames
-    /// this codec writes record no content size, so it reads through a 128 KiB
+    /// can omit the content size, and it reads through a 128 KiB
     /// buffer and grows the output as it goes.
     ///
     /// `try_reserve_exact` rather than `reserve`, because `original_len` is
