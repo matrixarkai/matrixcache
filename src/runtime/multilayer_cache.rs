@@ -16118,6 +16118,7 @@ fn two_queue_sharded_configuration_reaches_every_dram_tier() {
             .is_some_and(|policy| policy.refresh_millis == 60_000)
     }));
 }
+#[cfg(test)]
 mod external_ssd_batch_contract_tests {
     use super::*;
 
