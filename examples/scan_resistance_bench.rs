@@ -28,6 +28,7 @@
 //! ```
 
 use matrixcache::{CacheKey, CacheOptions, CacheReplacementPolicy, CacheTier, MultiLayerCache};
+use std::time::{Duration, Instant};
 
 const VALUE_BYTES: usize = 64;
 /// Three quarters of capacity: it fits, but only just, so a scan has to
@@ -54,16 +55,27 @@ fn scan_key(index: usize) -> CacheKey {
 /// Returns the hot-set hit rate, how many entries were evicted, and how many
 /// scan keys were admitted. The last two exist so a result cannot be a
 /// workload that never put the cache under pressure.
-fn measure(spec: u8, policy: CacheReplacementPolicy) -> (f64, u64, u64) {
+fn measure(
+    spec: u8,
+    policy: CacheReplacementPolicy,
+    two_queue: Option<Duration>,
+) -> (f64, u64, u64, f64, usize) {
     let cache = MultiLayerCache::try_with_options(CacheOptions::new(RESIDENT * VALUE_BYTES, 0, 0))
         .expect("cache");
     cache.set_replacement_policy_for_tier(CacheTier::Memory, policy);
     cache.set_insertion_point_spec(spec);
-
-    // Warm the hot set so it starts resident in every configuration.
-    for index in 0..HOT_KEYS {
+    if let Some(refresh) = two_queue {
         cache
-            .put(hot_key(index), vec![b'h'; VALUE_BYTES])
+            .set_memory_two_queue_policy(35, 30, refresh)
+            .expect("two-queue policy");
+    }
+
+    let hot_keys: Vec<_> = (0..HOT_KEYS).map(hot_key).collect();
+    let scan_keys: Vec<_> = (0..SCAN_KEYS).map(scan_key).collect();
+    // Warm the hot set so it starts resident in every configuration.
+    for key in &hot_keys {
+        cache
+            .put(key.clone(), vec![b'h'; VALUE_BYTES])
             .expect("put");
     }
 
@@ -71,29 +83,36 @@ fn measure(spec: u8, policy: CacheReplacementPolicy) -> (f64, u64, u64) {
     let mut hot_misses = 0_u64;
     let mut scan_cursor = 0_usize;
 
+    let started = Instant::now();
     for round in 0..ROUNDS {
         // Traffic over the hot set. A miss is refilled, as a real caller would.
         for step in 0..HOT_READS_PER_ROUND {
             let index = (round * 7 + step * 13) % HOT_KEYS;
-            let key = hot_key(index);
-            if cache.get(&key).expect("get").is_some() {
+            let key = &hot_keys[index];
+            if cache.get_shared(key).expect("get").is_some() {
                 hot_hits += 1;
             } else {
                 hot_misses += 1;
-                cache.put(key, vec![b'h'; VALUE_BYTES]).expect("put");
+                cache
+                    .put(key.clone(), vec![b'h'; VALUE_BYTES])
+                    .expect("put");
             }
         }
 
         // A scan: fresh keys, each read once, each admitted on the miss.
         for _ in 0..SCAN_READS_PER_ROUND {
-            let key = scan_key(scan_cursor % SCAN_KEYS);
+            let key = &scan_keys[scan_cursor % SCAN_KEYS];
             scan_cursor += 1;
-            if cache.get(&key).expect("get").is_none() {
-                cache.put(key, vec![b's'; VALUE_BYTES]).expect("put");
+            if cache.get_shared(key).expect("get").is_none() {
+                cache
+                    .put(key.clone(), vec![b's'; VALUE_BYTES])
+                    .expect("put");
             }
         }
     }
 
+    let requests = ROUNDS * (HOT_READS_PER_ROUND + SCAN_READS_PER_ROUND);
+    let requests_per_second = requests as f64 / started.elapsed().as_secs_f64();
     let total = hot_hits + hot_misses;
     let rate = if total == 0 {
         0.0
@@ -101,7 +120,13 @@ fn measure(spec: u8, policy: CacheReplacementPolicy) -> (f64, u64, u64) {
         hot_hits as f64 / total as f64 * 100.0
     };
     let stats = cache.stats();
-    (rate, stats.memory_evictions, stats.memory_fills)
+    (
+        rate,
+        stats.memory_evictions,
+        stats.memory_fills,
+        requests_per_second,
+        cache.footprint().memory_entries,
+    )
 }
 
 fn main() {
@@ -130,7 +155,7 @@ fn main() {
         let mut evictions = 0_u64;
         let mut fills = 0_u64;
         for spec in [0_u8, 1, 2, 3] {
-            let (rate, evicted, filled) = measure(spec, policy);
+            let (rate, evicted, filled, _, _) = measure(spec, policy, None);
             if spec == 0 {
                 baseline = rate;
                 evictions = evicted;
@@ -150,6 +175,18 @@ fn main() {
         );
         assert!(fills > 10_000, "{name}: only {fills} fills");
         println!("{name:<22}{cells}   ({evictions} evictions)");
+    }
+
+    println!("\nSame workload, insertion spec 0");
+    for (name, refresh) in [
+        ("SLRU", None),
+        ("Two queue, 0 ms refresh", Some(Duration::ZERO)),
+        ("Two queue, 60 s refresh", Some(Duration::from_secs(60))),
+    ] {
+        let (rate, evictions, fills, requests_per_second, resident) =
+            measure(0, CacheReplacementPolicy::Slru, refresh);
+        assert!(evictions > 10_000 && fills > 10_000);
+        println!("{name:<26} {rate:>6.2}% hot hits  {requests_per_second:>10.0} requests/s  {resident} resident");
     }
 
     println!(
