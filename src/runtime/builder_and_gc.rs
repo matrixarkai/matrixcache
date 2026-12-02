@@ -1962,6 +1962,13 @@ impl CacheInner {
         }
     }
 
+    fn has_live_ttl_entry(&self, key: &CacheKey, now_millis: u64) -> bool {
+        !self.entry_expired(key, now_millis)
+            && (self.memory.contains_key(key)
+                || self.pmem.contains_key(key)
+                || self.indexed_ssd_block_exists(key))
+    }
+
     fn entry_expired(&self, key: &CacheKey, now_millis: u64) -> bool {
         self.ttl_in_use
             && self

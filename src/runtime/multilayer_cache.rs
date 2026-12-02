@@ -3977,6 +3977,37 @@ impl MultiLayerCache {
         result
     }
 
+    /// Refresh the remaining lifetime of a live entry without rewriting its value.
+    /// A zero duration clears its expiry. Returns false for missing or expired keys.
+    pub fn refresh_ttl(&self, key: &CacheKey, ttl: Duration) -> Result<bool, CacheError> {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        if !inner.started {
+            return Err(CacheError::Stopped);
+        }
+        let now = CoarseClock::now_millis();
+        if !inner.has_live_ttl_entry(key, now) {
+            return Ok(false);
+        }
+        let ttl_millis = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
+        inner.ttl_in_use |= ttl_millis != 0;
+        inner.set_entry_expiry(key, ttl_millis, now);
+        Ok(true)
+    }
+
+    /// Remaining lifetime of a live entry. Returns `None` for an entry with no
+    /// expiry and `CacheError::NotFound` for a missing or expired key.
+    pub fn remaining_ttl(&self, key: &CacheKey) -> Result<Option<Duration>, CacheError> {
+        let inner = self.inner.read().expect("cache lock poisoned");
+        if !inner.started {
+            return Err(CacheError::Stopped);
+        }
+        let now = CoarseClock::now_millis();
+        if !inner.has_live_ttl_entry(key, now) {
+            return Err(CacheError::NotFound);
+        }
+        Ok(inner.expiries.get(key).map(|expiry| Duration::from_millis(expiry.saturating_sub(now))))
+    }
+
     /// Time to live given to entries that do not ask for their own.
     ///
     /// Zero, the default, means entries do not expire. Applies to entries
@@ -12753,6 +12784,16 @@ impl ShardedMultiLayerCache {
         self.shard_for_key(&key).put_with_ttl(key, value, ttl)
     }
 
+    /// Refresh the remaining lifetime of a live entry on its owning shard.
+    pub fn refresh_ttl(&self, key: &CacheKey, ttl: Duration) -> Result<bool, CacheError> {
+        self.shard_for_key(key).refresh_ttl(key, ttl)
+    }
+
+    /// Remaining lifetime of a live entry on its owning shard.
+    pub fn remaining_ttl(&self, key: &CacheKey) -> Result<Option<Duration>, CacheError> {
+        self.shard_for_key(key).remaining_ttl(key)
+    }
+
     /// Time to live for entries that do not ask for their own, on every shard.
     pub fn set_default_ttl(&self, ttl: Duration) {
         for shard in self.shards.iter() {
@@ -15802,5 +15843,82 @@ impl MultiLayerCache {
 impl Default for MultiLayerCache {
     fn default() -> Self {
         Self::new(16 * 1024 * 1024, unique_temp_path("cache"))
+    }
+}
+
+#[cfg(test)]
+mod refresh_ttl_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_ttl_changes_expiry_without_rewriting_or_reviving_entries() {
+        verify_refresh(1 << 20, 0);
+        verify_refresh(0, 8 << 20);
+    }
+
+    #[test]
+    fn queued_ssd_promotion_observes_the_refreshed_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::try_with_options(CacheOptions {
+            dram_capacity: 0,
+            pmem_capacity: 0,
+            ssd_capacity: 8 << 20,
+            ssd_paths: vec![dir.path().to_owned()],
+            ..CacheOptions::default()
+        }).unwrap();
+        let key = CacheKey::string(1, "queued-expiry");
+        cache.put(key.clone(), vec![42; 128]).unwrap();
+        cache.set_capacity_for_tier(CacheTier::Memory, 1 << 20);
+        cache.async_promotion_queue.lock().unwrap().max_entries = 8;
+        assert_eq!(cache.get_with_tier(&key).unwrap().unwrap().tier, CacheReadTier::Ssd);
+        assert_eq!(cache.async_promotion_queue.lock().unwrap().jobs.len(), 1);
+        assert!(cache.refresh_ttl(&key, Duration::from_millis(1)).unwrap());
+
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while cache.peek(&key) {
+            assert!(Instant::now() < timeout, "cache clock did not advance");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let report = cache.drain_async_promotions(1).unwrap();
+        assert_eq!((report.drained, report.promoted, report.skipped), (1, 0, 1));
+        assert!(cache.get(&key).unwrap().is_none());
+    }
+
+    fn verify_refresh(memory_bytes: usize, ssd_bytes: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::try_with_options(CacheOptions {
+            dram_capacity: memory_bytes,
+            pmem_capacity: 0,
+            ssd_capacity: ssd_bytes,
+            ssd_paths: vec![dir.path().to_owned()],
+            ..CacheOptions::default()
+        }).unwrap();
+        let key = CacheKey {
+            shard_id: 1,
+            record_key: "key".into(),
+            namespace: "ttl-test".into(),
+            selector: "".into(),
+        };
+        assert!(!cache.refresh_ttl(&key, Duration::from_secs(5)).unwrap());
+        assert!(matches!(cache.remaining_ttl(&key), Err(CacheError::NotFound)));
+        cache.put(key.clone(), vec![42]).unwrap();
+        let writes = cache.stats().puts;
+        let device_writes = cache.stats().ssd_bytes_written;
+        assert!(cache.refresh_ttl(&key, Duration::from_secs(5)).unwrap());
+        let remaining = cache.remaining_ttl(&key).unwrap().unwrap();
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(5));
+        assert!(cache.refresh_ttl(&key, Duration::ZERO).unwrap());
+        assert_eq!(cache.remaining_ttl(&key).unwrap(), None);
+        assert_eq!(cache.get(&key).unwrap(), Some(vec![42]));
+        assert_eq!(cache.stats().puts, writes);
+        assert_eq!(cache.stats().ssd_bytes_written, device_writes);
+        {
+            let mut inner = cache.inner.write().unwrap();
+            let shared = inner.shared_key(&key);
+            inner.expiries.insert(shared, 0);
+        }
+        assert!(!cache.refresh_ttl(&key, Duration::from_secs(5)).unwrap());
+        assert!(matches!(cache.remaining_ttl(&key), Err(CacheError::NotFound)));
+        assert!(!cache.peek(&key));
     }
 }
