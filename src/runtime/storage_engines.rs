@@ -628,7 +628,7 @@ impl CachePinnedHandle {
     pub fn buffer(&self) -> CacheBuffer {
         CacheBuffer {
             key: Arc::clone(&self.key.record_key),
-            value: Arc::clone(&self.value),
+            value: CacheBufferValue::Heap(Arc::clone(&self.value)),
             logical_size: None,
             tier: Some(self.tier),
             cache: None,
@@ -857,11 +857,32 @@ pub struct CacheBuffer {
     /// Private, and `key()` still hands out a `&str`, so this is invisible
     /// from outside.
     key: Arc<str>,
-    value: Arc<[u8]>,
+    value: CacheBufferValue,
     logical_size: Option<usize>,
     tier: Option<CacheReadTier>,
     cache: Option<MultiLayerCache>,
     handle: Option<CachePinnedHandle>,
+}
+
+#[derive(Clone)]
+enum CacheBufferValue {
+    Heap(Arc<[u8]>),
+    Slab(SlabAllocation),
+}
+
+impl CacheBufferValue {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(value) => value,
+            Self::Slab(value) => value.as_slice(),
+        }
+    }
+}
+
+impl std::fmt::Debug for CacheBufferValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), formatter)
+    }
 }
 
 const STORAGE_BATCH_LINEAR_SCAN_MAX_KEYS: usize = 64;
@@ -991,7 +1012,7 @@ impl CacheBuffer {
     pub fn new(value: impl Into<Vec<u8>>) -> Self {
         Self {
             key: Arc::from(""),
-            value: Arc::from(value.into()),
+            value: CacheBufferValue::Heap(Arc::from(value.into())),
             logical_size: None,
             tier: None,
             cache: None,
@@ -1003,10 +1024,22 @@ impl CacheBuffer {
         Self::new(value.into().into_bytes())
     }
 
+    /// Put an owned slab slice behind the standard cache-buffer interface.
+    pub fn from_slab(key: impl Into<String>, value: SlabAllocation) -> Self {
+        Self {
+            key: Arc::from(key.into()),
+            value: CacheBufferValue::Slab(value),
+            logical_size: None,
+            tier: None,
+            cache: None,
+            handle: None,
+        }
+    }
+
     fn from_handle(key: Arc<str>, cache: MultiLayerCache, handle: CachePinnedHandle) -> Self {
         Self {
             key,
-            value: Arc::clone(&handle.value),
+            value: CacheBufferValue::Heap(Arc::clone(&handle.value)),
             logical_size: None,
             tier: Some(handle.tier),
             cache: Some(cache),
@@ -1017,7 +1050,7 @@ impl CacheBuffer {
     fn clone_detached(&self) -> Self {
         Self {
             key: Arc::clone(&self.key),
-            value: Arc::clone(&self.value),
+            value: self.value.clone(),
             logical_size: self.logical_size,
             tier: self.tier,
             cache: None,
@@ -1044,7 +1077,7 @@ impl CacheBuffer {
     pub fn view(key: impl Into<String>, logical_size: usize) -> Self {
         Self {
             key: Arc::from(key.into()),
-            value: Arc::from(Vec::new()),
+            value: CacheBufferValue::Heap(Arc::from(Vec::new())),
             logical_size: Some(logical_size),
             tier: None,
             cache: None,
@@ -1066,11 +1099,11 @@ impl CacheBuffer {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.value
+        self.value.as_slice()
     }
 
     pub fn data_ptr(&self) -> *const u8 {
-        self.value.as_ptr()
+        self.data().as_ptr()
     }
 
     pub fn value(&self) -> &[u8] {
@@ -1078,7 +1111,14 @@ impl CacheBuffer {
     }
 
     pub fn size(&self) -> usize {
-        self.logical_size.unwrap_or(self.value.len())
+        self.logical_size.unwrap_or(self.data().len())
+    }
+
+    fn resident_payload_bytes(&self) -> usize {
+        match &self.value {
+            CacheBufferValue::Heap(_) => self.size(),
+            CacheBufferValue::Slab(slot) => slot.slot_bytes(),
+        }
     }
 
     pub fn tier(&self) -> Option<CacheReadTier> {
@@ -1086,7 +1126,14 @@ impl CacheBuffer {
     }
 
     pub fn to_vec(&self) -> Vec<u8> {
-        self.value.to_vec()
+        self.data().to_vec()
+    }
+
+    fn shared_heap_value(&self) -> Arc<[u8]> {
+        match &self.value {
+            CacheBufferValue::Heap(value) => Arc::clone(value),
+            CacheBufferValue::Slab(value) => Arc::from(value.as_slice()),
+        }
     }
 
     #[allow(non_snake_case)]

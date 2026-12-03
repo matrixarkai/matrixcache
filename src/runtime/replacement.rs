@@ -1555,20 +1555,64 @@ pub const INVALID_LRU: u16 = u16::MAX;
 type MemEvictionHandler = Arc<dyn Fn(CacheBuffer) + Send + Sync>;
 
 fn cache_buffer_space(buffer: &CacheBuffer) -> usize {
-    buffer.key().len().saturating_add(buffer.size())
+    buffer.key().len().saturating_add(buffer.resident_payload_bytes())
 }
 
 fn clone_cache_buffer(buffer: &CacheBuffer) -> CacheBuffer {
-    CacheBuffer {
-        // The source buffer already holds the characters behind a handle, so
-        // this shares them rather than allocating a second copy.
-        key: Arc::clone(&buffer.key),
-        value: Arc::clone(&buffer.value),
-        logical_size: buffer.logical_size,
-        tier: buffer.tier,
-        cache: None,
-        handle: None,
-    }
+    buffer.clone_detached()
+}
+
+#[cfg(test)]
+#[test]
+fn slab_cache_buffer_survives_key_eviction_without_copying() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let donor = arena.add_pool("donor", bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+    let slab = arena.allocate(donor, bytes, b"payload").unwrap();
+    let pointer = slab.as_slice().as_ptr();
+    let mut fifo = ReplacementFifo::new(bytes + "entry".len());
+    fifo.init().unwrap();
+    assert!(fifo.put(CacheBuffer::from_slab("entry", slab)).is_empty());
+    assert_eq!(fifo.used_space(), bytes + "entry".len());
+    let held = fifo.get("entry").unwrap();
+    assert_eq!(held.data_ptr(), pointer);
+    let mut replacement = CacheBuffer::new(b"next".to_vec());
+    replacement.set_key("other");
+    let evicted = fifo.put(replacement);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].key(), "entry");
+    drop(evicted);
+    assert!(fifo.get("entry").is_none());
+    assert_eq!(fifo.used_space(), "other".len() + b"next".len());
+    assert_eq!(held.data(), b"payload");
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    assert!(matches!(arena.allocate(receiver, bytes, b"blocked"), Err(CacheError::CapacityExceeded)));
+    drop(held);
+    assert!(arena.allocate(receiver, bytes, b"ready").is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn slab_cache_buffer_uses_slot_capacity_in_a_segmented_policy() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let pool = arena.add_pool("slru", bytes, classes).unwrap();
+    let slab = arena.allocate(pool, 128, b"payload").unwrap();
+    let pointer = slab.as_slice().as_ptr();
+    let slot_bytes = slab.slot_bytes();
+    let mut slru = ReplacementSlru::with_num_segments(bytes, 1);
+    slru.init().unwrap();
+    assert!(slru.put(CacheBuffer::from_slab("entry", slab)).is_empty());
+    assert_eq!(slru.used_space(), "entry".len() + slot_bytes);
+    let buffer = slru.get("entry").unwrap();
+    assert_eq!(buffer.data_ptr(), pointer);
+    assert_eq!(buffer.data(), b"payload");
+    drop(slru.delete("entry").unwrap());
+    assert_eq!(slru.used_space(), 0);
+    assert_eq!(buffer.data(), b"payload");
 }
 
 #[derive(Debug, Clone)]
