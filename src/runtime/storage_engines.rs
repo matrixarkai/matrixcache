@@ -837,6 +837,9 @@ pub struct CacheReadResult {
     pub tier: CacheReadTier,
 }
 
+/// Shared immutable bytes and the tier that served the read.
+pub type SharedCacheReadResult = (Arc<[u8]>, CacheReadTier);
+
 /// A value read from a cache, together with where it came from.
 ///
 /// Carries the key, the bytes, the [`CacheReadTier`] that served them and -- when
