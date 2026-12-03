@@ -380,6 +380,97 @@ impl ShardedMultiLayerCache {
 mod cold_tier_migration_tests {
     use super::*;
 
+    #[derive(Debug, Default)]
+    struct ReclaimingStore(Mutex<AHashMap<String, Vec<u8>>>);
+
+    impl SsdBlockStore for ReclaimingStore {
+        fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
+            self.0.lock().unwrap().get(key).cloned().ok_or(CacheError::NotFound)
+        }
+
+        fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
+            self.0.lock().unwrap().insert(key.to_owned(), value);
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> Result<(), CacheError> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        fn reset(&self) -> Result<(), CacheError> {
+            self.0.lock().unwrap().clear();
+            Ok(())
+        }
+
+        fn flush(&self) -> Result<(), CacheError> {
+            Ok(())
+        }
+
+        fn visit(&self, _: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reeviction_restores_an_external_ssd_copy_reclaimed_after_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = CacheOptions::new(8, 0, 1 << 20)
+            .with_ssd_paths([dir.path().to_path_buf()])
+            .with_ssd_write_through(false)
+            .with_read_promotion(false, true)
+            .with_eviction_handler_enabled(true);
+        options.ssd_block_durability = false;
+        let store = Arc::new(ReclaimingStore::default());
+        let cache = MultiLayerCache::try_with_ssd_store(options, store.clone()).unwrap();
+        let first = CacheKey::string(10, "first");
+        cache.put(first.clone(), b"12345678".to_vec()).unwrap();
+        cache.put(CacheKey::string(10, "second"), b"abcdefgh".to_vec()).unwrap();
+        assert_eq!(cache.get_no_promotion(&first).unwrap().unwrap().tier, CacheReadTier::Ssd);
+
+        assert_eq!(cache.get(&first).unwrap().as_deref(), Some(b"12345678".as_slice()));
+        cache.drain_async_promotions(1).unwrap();
+        assert_eq!(cache.get_no_promotion(&first).unwrap().unwrap().tier, CacheReadTier::Memory);
+
+        assert!(!store.0.lock().unwrap().is_empty());
+        let fills = cache.stats().disk_fills;
+        store.reset().unwrap();
+        #[cfg(not(feature = "rocksdb-ssd"))]
+        std::fs::remove_file(cache.inner.read().unwrap().disk_path(&first)).unwrap();
+        cache.set_capacity_for_tier(CacheTier::Memory, 0);
+        assert_eq!(cache.stats().disk_fills, fills + 1);
+        let read = cache.get_no_promotion(&first).unwrap().expect("re-evicted value");
+        assert_eq!(read.tier, CacheReadTier::Ssd);
+        assert_eq!(read.value, b"12345678");
+    }
+
+    #[test]
+    fn ssd_promotion_and_reeviction_reuse_the_existing_disk_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(8, 0, 1 << 20)
+            .with_ssd_paths([dir.path().to_path_buf()])
+            .with_ssd_write_through(false)
+            .with_read_promotion(false, true)
+            .with_eviction_handler_enabled(true);
+        let cache = MultiLayerCache::try_with_options(options).unwrap();
+        let first = CacheKey::string(10, "first");
+        let second = CacheKey::string(10, "second");
+        cache.put(first.clone(), b"12345678".to_vec()).unwrap();
+        cache.put(second, b"abcdefgh".to_vec()).unwrap();
+        assert_eq!(cache.get_no_promotion(&first).unwrap().unwrap().tier, CacheReadTier::Ssd);
+
+        assert_eq!(cache.get(&first).unwrap().as_deref(), Some(b"12345678".as_slice()));
+        cache.drain_async_promotions(1).unwrap();
+        assert_eq!(cache.get_no_promotion(&first).unwrap().unwrap().tier, CacheReadTier::Memory);
+        let fills = cache.stats().disk_fills;
+
+        cache.set_capacity_for_tier(CacheTier::Memory, 0);
+        let read = cache.get_no_promotion(&first).unwrap().unwrap();
+        assert_eq!(read.tier, CacheReadTier::Ssd);
+        assert_eq!(read.value, b"12345678");
+        assert_eq!(cache.stats().disk_fills, fills);
+    }
+
     #[test]
     fn options_control_eviction_demotion_from_start() {
         for enabled in [false, true] {
