@@ -1012,6 +1012,13 @@ fn coalesce_storage_delete_keys(keys: &[String]) -> Vec<String> {
 }
 
 impl CacheBuffer {
+    fn is_on_draining_slab(&self) -> bool {
+        match &self.value {
+            CacheBufferValue::Slab(value) => value.is_on_draining_slab(),
+            CacheBufferValue::Heap(_) => false,
+        }
+    }
+
     pub fn new(value: impl Into<Vec<u8>>) -> Self {
         Self {
             key: Arc::from(""),

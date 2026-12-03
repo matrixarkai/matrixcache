@@ -1950,6 +1950,56 @@ fn slab_cache_buffer_uses_slot_capacity_in_a_segmented_policy() {
     assert_eq!(buffer.data(), b"payload");
 }
 
+#[cfg(test)]
+#[test]
+fn fifo_releases_draining_slab_entries_but_preserves_detached_handles() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let donor = arena.add_pool("donor", bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+    let mut fifo = ReplacementFifo::new(bytes);
+    fifo.init().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    fifo.register_mem_eviction_handler(move |buffer| {
+        assert_eq!(buffer.key(), "victim");
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    fifo.put(CacheBuffer::from_slab("victim", arena.allocate(donor, 72, b"held").unwrap()));
+    let held = fifo.get("victim").unwrap();
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    assert_eq!(fifo.evict_draining_slab_entries(), 1);
+    assert_eq!(fifo.evict_draining_slab_entries(), 0);
+    assert_eq!(fifo.used_space(), 0);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(held.data(), b"held");
+    assert!(arena.allocate(receiver, 72, b"still held").is_err());
+    drop(held);
+    assert!(arena.allocate(receiver, 72, b"released").is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn segmented_slab_maintenance_releases_only_the_draining_class() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let pool = arena.add_pool("pool", bytes, classes).unwrap();
+    arena.set_pool_class_rebalancing(pool, true).unwrap();
+    let slru = ConcurrentReplacementSlru::with_num_segments(bytes, 2);
+    slru.init().unwrap();
+    slru.put(CacheBuffer::from_slab("victim", arena.allocate(pool, 72, b"small").unwrap()));
+    let mut heap = CacheBuffer::new(b"keep".to_vec());
+    heap.set_key("other");
+    slru.put(heap);
+    assert!(arena.allocate(pool, 4096, b"large").is_err());
+    assert_eq!(slru.evict_draining_slab_entries(), 1);
+    assert!(slru.get("victim").is_none());
+    assert_eq!(slru.get("other").unwrap().data(), b"keep");
+    assert!(arena.allocate(pool, 4096, b"available").is_ok());
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplacementPolicyBase {
     capacity: usize,
@@ -2044,6 +2094,25 @@ pub struct ReplacementFifo {
 }
 
 impl ReplacementFifo {
+    /// Evict entries on slabs marked for pool transfer or class reassignment.
+    /// Detached handles continue to own their slots until they are dropped.
+    pub fn evict_draining_slab_entries(&mut self) -> usize {
+        let keys: Vec<_> = self.index.iter()
+            .filter(|(_, entry)| entry.buffer.is_on_draining_slab())
+            .map(|(key, _)| Arc::clone(key))
+            .collect();
+        let mut evicted = 0;
+        for key in keys {
+            if let Some(buffer) = self.delete(&key) {
+                evicted += 1;
+                if let Some(handler) = &self.mem_eviction_func {
+                    handler(buffer);
+                }
+            }
+        }
+        evicted
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self {
             base: ReplacementPolicyBase::new(capacity),
@@ -2387,6 +2456,16 @@ pub struct ReplacementSlru {
 }
 
 impl ReplacementSlru {
+    /// Evict entries on slabs marked for pool transfer or class reassignment.
+    /// Detached handles continue to own their slots until they are dropped.
+    pub fn evict_draining_slab_entries(&mut self) -> usize {
+        let keys: Vec<_> = self.index.iter()
+            .filter(|(_, entry)| entry.buffer.is_on_draining_slab())
+            .map(|(key, _)| Arc::clone(key))
+            .collect();
+        keys.into_iter().filter_map(|key| self.evict_key(&key)).count()
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self::with_num_segments(capacity, SLRU_DEFAULT_NUM_SEGMENTS)
     }
@@ -3113,6 +3192,13 @@ pub struct ConcurrentReplacementSlru {
 }
 
 impl ConcurrentReplacementSlru {
+    /// Sweep each segment for entries backed by draining slabs.
+    pub fn evict_draining_slab_entries(&self) -> usize {
+        self.segments.iter()
+            .map(|segment| self.lock(segment).evict_draining_slab_entries())
+            .sum()
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self::with_num_segments(capacity, SLRU_DEFAULT_NUM_SEGMENTS)
     }
