@@ -12,6 +12,7 @@ struct SlabArenaState {
     slab_limit: usize,
     pools: Vec<SlabPoolState>,
     slabs: Vec<AllocationSlab>,
+    available: BTreeMap<(usize, usize), std::collections::BTreeSet<usize>>,
 }
 
 struct SlabPoolState {
@@ -35,6 +36,11 @@ struct AllocationSlab {
 }
 
 impl AllocationSlab {
+    fn is_available(&self) -> bool {
+        !self.draining && self.reclassify_to.is_none()
+            && (!self.free.is_empty() || self.unallocated.len() >= self.slot_bytes)
+    }
+
     fn is_empty(&self) -> bool {
         self.next_slot == self.free.len()
     }
@@ -272,9 +278,31 @@ impl SlabArena {
 }
 
 impl SlabArenaState {
+    fn refresh_available(&mut self, index: usize) {
+        let slab = &self.slabs[index];
+        let key = (slab.pool, slab.slot_bytes);
+        if slab.is_available() {
+            self.available.entry(key).or_default().insert(index);
+        } else {
+            self.remove_available(key, index);
+        }
+    }
+
+    fn remove_available(&mut self, key: (usize, usize), index: usize) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.available.entry(key) {
+            entry.get_mut().remove(&index);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
     fn cancel_class_rebalance(&mut self, pool: usize) {
-        for slab in self.slabs.iter_mut().filter(|slab| slab.pool == pool) {
-            slab.reclassify_to = None;
+        for index in 0..self.slabs.len() {
+            let slab = &mut self.slabs[index];
+            if slab.pool == pool && slab.reclassify_to.take().is_some() {
+                self.refresh_available(index);
+            }
         }
     }
 
@@ -286,11 +314,12 @@ impl SlabArenaState {
         {
             return;
         }
-        if let Some(slab) = self.slabs.iter_mut()
-            .filter(|slab| slab.pool == pool && slab.slot_bytes != slot_bytes && !slab.draining)
-            .min_by_key(|slab| (slab.next_slot - slab.free.len()) * slab.slot_bytes)
+        if let Some((index, _)) = self.slabs.iter().enumerate()
+            .filter(|(_, slab)| slab.pool == pool && slab.slot_bytes != slot_bytes && !slab.draining)
+            .min_by_key(|(_, slab)| (slab.next_slot - slab.free.len()) * slab.slot_bytes)
         {
-            slab.reclassify_to = Some(slot_bytes);
+            self.slabs[index].reclassify_to = Some(slot_bytes);
+            self.refresh_available(index);
         }
     }
 
@@ -310,7 +339,11 @@ impl SlabArenaState {
             .collect::<Vec<_>>();
         candidates.sort_unstable();
         for (rank, (_, _, _, index)) in candidates.into_iter().enumerate() {
-            self.slabs[index].draining = rank < to_drain;
+            let draining = rank < to_drain;
+            if self.slabs[index].draining != draining {
+                self.slabs[index].draining = draining;
+                self.refresh_available(index);
+            }
         }
     }
 
@@ -380,14 +413,8 @@ impl SlabArenaState {
             .classes
             .slot_size(requested_bytes)
             .ok_or(CacheError::CapacityExceeded)?;
-        let slots_per_slab = SlabSizeClasses::SLAB_BYTES / slot_bytes;
-        let reusable = self.slabs.iter().position(|slab| {
-            slab.pool == pool
-                && !slab.draining
-                && slab.reclassify_to.is_none()
-                && slab.slot_bytes == slot_bytes
-                && (!slab.free.is_empty() || slab.next_slot < slots_per_slab)
-        });
+        let reusable = self.available.get(&(pool, slot_bytes))
+            .and_then(|slabs| slabs.first().copied());
         let slab_id = if let Some(slab) = reusable {
             slab
         } else if let Some(empty) = self
@@ -396,6 +423,7 @@ impl SlabArenaState {
             .position(|slab| slab.pool == pool && !slab.draining && slab.is_empty()
                 && slab.reclassify_to.is_none_or(|target| target == slot_bytes))
         {
+            self.remove_available((pool, self.slabs[empty].slot_bytes), empty);
             self.slabs[empty].reset(pool, slot_bytes);
             empty
         } else {
@@ -421,6 +449,9 @@ impl SlabArenaState {
         });
         slab.requested_bytes += requested_bytes;
         slab.payload_bytes += payload_bytes;
+        if reusable.is_some() != slab.is_available() {
+            self.refresh_available(slab_id);
+        }
         Ok(OwnedSlabSlot {
             slab: slab_id,
             slot,
@@ -434,9 +465,13 @@ impl SlabArenaState {
     fn release(&mut self, slot: &mut OwnedSlabSlot) {
         let bytes = std::mem::take(&mut slot.bytes);
         let slab = &mut self.slabs[slot.slab];
+        let was_available = slab.is_available();
         slab.requested_bytes -= slot.requested_bytes;
         slab.payload_bytes -= slot.payload_bytes;
         slab.free.push((slot.slot, bytes));
+        if !was_available && slab.is_available() {
+            self.refresh_available(slot.slab);
+        }
     }
 
     fn set_payload_len(&mut self, slot: &mut OwnedSlabSlot, payload_len: usize) {
