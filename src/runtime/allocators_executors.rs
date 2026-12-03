@@ -1355,7 +1355,7 @@ struct PoolObject {
 
 enum PoolObjectStorage {
     Heap(Vec<u8>),
-    Slab(SlabAllocation),
+    Slab(OwnedSlabSlot),
 }
 
 impl std::fmt::Debug for PoolObjectStorage {
@@ -1371,20 +1371,20 @@ impl PoolObjectStorage {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Heap(data) => data,
-            Self::Slab(slot) => slot.slot_storage(),
+            Self::Slab(slot) => &slot.bytes,
         }
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             Self::Heap(data) => data,
-            Self::Slab(slot) => slot.exclusive_slot(),
+            Self::Slab(slot) => &mut slot.bytes,
         }
     }
 }
 
 struct FixedSlabBacking {
-    arena: SlabArena,
+    arena: SlabArenaState,
     pool: usize,
 }
 
@@ -1392,7 +1392,7 @@ impl std::fmt::Debug for FixedSlabBacking {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("FixedSlabBacking")
-            .field("usage", &self.arena.pool_usage(self.pool))
+            .field("assigned_slabs", &self.arena.pools[self.pool].assigned_slabs)
             .finish()
     }
 }
@@ -1426,11 +1426,13 @@ impl Clone for PoolBasedMemoryAllocatorBase {
         copy.num_freed_objects = self.num_freed_objects;
         copy.live = self.live.iter().map(|(&address, object)| {
             let source = object.data.as_slice();
-            let data = match &copy.slabs {
-                Some(slabs) => PoolObjectStorage::Slab(
-                    slabs.arena.allocate(slabs.pool, self.object_len, source)
-                        .expect("copy has room for all live objects"),
-                ),
+            let data = match &mut copy.slabs {
+                Some(slabs) => {
+                    let mut slot = slabs.arena.reserve(slabs.pool, self.object_len)
+                        .expect("copy has room for all live objects");
+                    slot.bytes.copy_from_slice(source);
+                    PoolObjectStorage::Slab(slot)
+                }
                 None => PoolObjectStorage::Heap(source.to_vec()),
             };
             (address, PoolObject {
@@ -1495,7 +1497,7 @@ impl PoolBasedMemoryAllocatorBase {
             ));
         }
         let classes = SlabSizeClasses::generate(object_len, object_len, 1.25, false)?;
-        let arena = SlabArena::new(capacity_bytes);
+        let mut arena = SlabArenaState::new(capacity_bytes);
         let pool = arena.add_pool("objects", capacity_bytes, classes)?;
         let mut allocator = Self::new(capacity_bytes, max_thread_count, object_len);
         allocator.slabs = Some(FixedSlabBacking { arena, pool });
@@ -1530,7 +1532,7 @@ impl PoolBasedMemoryAllocatorBase {
 
     fn occupied_bytes(&self) -> usize {
         self.slabs.as_ref().map_or(self.num_occupied_bytes, |slabs| {
-            slabs.arena.pool_usage(slabs.pool).expect("fixed slab pool").1 * SlabSizeClasses::SLAB_BYTES
+            slabs.arena.pools[slabs.pool].assigned_slabs * SlabSizeClasses::SLAB_BYTES
         })
     }
 
@@ -1632,8 +1634,8 @@ impl CacheAllocatorApi for PoolBasedMemoryAllocatorBase {
         if len == 0 || len >= self.object_len {
             return Err(CacheError::CapacityExceeded);
         }
-        let data = if let Some(slabs) = &self.slabs {
-            let mut data = PoolObjectStorage::Slab(slabs.arena.allocate(slabs.pool, self.object_len, &[])?);
+        let data = if let Some(slabs) = &mut self.slabs {
+            let mut data = PoolObjectStorage::Slab(slabs.arena.reserve(slabs.pool, self.object_len)?);
             data.as_mut_slice().fill(0);
             data
         } else {
@@ -1667,7 +1669,10 @@ impl CacheAllocatorApi for PoolBasedMemoryAllocatorBase {
     }
 
     fn free(&mut self, ptr: AllocatorAddress, _len: usize) -> Result<(), CacheError> {
-        let _object = self.live.remove(&ptr).ok_or(CacheError::NotFound)?;
+        let object = self.live.remove(&ptr).ok_or(CacheError::NotFound)?;
+        if let PoolObjectStorage::Slab(mut slot) = object.data {
+            self.slabs.as_mut().expect("slab-backed object has an arena").arena.release(&mut slot);
+        }
         self.free_list.push(ptr);
         self.num_freed_objects = self.num_freed_objects.saturating_add(1);
         Ok(())
