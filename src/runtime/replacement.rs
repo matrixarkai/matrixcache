@@ -572,8 +572,13 @@ impl ReplacementTinyLfu {
         if self.tiny.contains(&key) || self.main.contains(&key) {
             return false;
         }
+        self.insert_new_shared(Arc::new(key));
+        true
+    }
+
+    fn insert_new_shared(&mut self, key: Arc<CacheKey>) {
         self.frequency.record(&key);
-        self.tiny.push_back_if_absent_shared(Arc::new(key));
+        self.tiny.push_back_if_absent_shared(key);
         let limit = (self.tiny.len() + self.main.len()) * self.tiny_percent / 100;
         if self.tiny.len() > limit {
             let tail = self.tiny.pop_front_shared().expect("Tiny queue above limit");
@@ -589,7 +594,20 @@ impl ReplacementTinyLfu {
                 self.main.push_back_if_absent_shared(main);
             }
         }
-        true
+    }
+
+    fn contains(&self, key: &CacheKey) -> bool {
+        self.tiny.contains(key) || self.main.contains(key)
+    }
+
+    fn clear(&mut self) {
+        self.tiny.clear();
+        self.main.clear();
+    }
+
+    fn structure_bytes(&self) -> usize {
+        self.tiny.footprint_bytes().1 + self.main.footprint_bytes().1
+            + self.frequency.footprint_bytes()
     }
 
     pub fn record_access(&mut self, key: &CacheKey) -> bool {

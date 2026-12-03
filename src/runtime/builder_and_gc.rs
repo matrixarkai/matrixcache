@@ -2464,6 +2464,7 @@ impl CacheInner {
         // strongest evidence an entry is not the one-hit-wonder the insertion
         // point is there to filter out.
         if self.memory_two_queue.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, epoch))
+            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.contains(key))
             || self.memory_replacement_policy == CacheReplacementPolicy::Lru
             || self.pmem_replacement_policy == CacheReplacementPolicy::Lru
             || self.ssd_replacement_policy == CacheReplacementPolicy::Lru
@@ -2489,15 +2490,19 @@ impl CacheInner {
         if let Some(policy) = &mut self.memory_two_queue {
             policy.record_read(key, CoarseClock::now_millis());
         }
+        if let Some(policy) = &mut self.memory_tiny_lfu {
+            policy.record_access(key);
+        }
         self.pmem_order.touch_access(key);
         self.disk_order.touch_access(key);
     }
 
     fn record_hit(&mut self, key: &CacheKey, block_bytes: usize) {
         let seen_at = self.record_hit_metadata(key, block_bytes);
-        let refresh_two_queue = self.memory_two_queue.as_ref()
-            .is_some_and(|policy| policy.read_needs_refresh(key, CoarseClock::now_millis()));
-        if !refresh_two_queue && !self.access_order_needs_refresh(seen_at) {
+        let refresh_policy = self.memory_two_queue.as_ref()
+            .is_some_and(|policy| policy.read_needs_refresh(key, CoarseClock::now_millis()))
+            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.contains(key));
+        if !refresh_policy && !self.access_order_needs_refresh(seen_at) {
             return;
         }
         // Advance the stamp with the move it describes. The extra lookup is on
@@ -2647,7 +2652,7 @@ impl CacheInner {
     /// Returns true when the filter is off, when there is room, or when there
     /// is no victim to compare against -- an empty cache admits, as it must.
     fn candidate_beats_the_victim(&self, key: &CacheKey, value_len: usize) -> bool {
-        if !self.admission_filter_enabled {
+        if self.memory_tiny_lfu.is_some() || !self.admission_filter_enabled {
             return true;
         }
         // Nothing has to be evicted, so nothing has to be compared.
@@ -2655,7 +2660,7 @@ impl CacheInner {
             return true;
         }
         if let Some(policy) = &self.memory_two_queue {
-            return self.two_queue_memory_victim(policy).is_none_or(|(victim, reason, _)| {
+            return self.ordered_memory_victim(policy.eviction_order()).is_none_or(|(victim, reason, _)| {
                 reason == EvictionReason::Expired
                     || self.access_frequency.estimate(key) >= self.access_frequency.estimate(victim)
             });
@@ -2770,6 +2775,15 @@ impl CacheInner {
             self.stats.eviction_oversize += 1;
             return false;
         }
+        if self.memory_tiny_lfu.is_some() && self.resident_value(key).is_none() {
+            // CacheLib makes room for a new item before linking it into Tiny.
+            let limit = self.memory_capacity_bytes - value_len;
+            self.evict_memory_to_limit_since(limit, eviction_started);
+            if self.memory_bytes > limit {
+                self.stats.memory_admission_rejected += 1;
+                return false;
+            }
+        }
         // The sketch was sized from a guess about what an entry costs. This is
         // the path that reads it, so this is where the guess gets corrected.
         self.size_the_sketch_for_what_is_resident();
@@ -2809,6 +2823,9 @@ impl CacheInner {
             }
         } else {
             if let Some(policy) = &mut self.memory_two_queue {
+                policy.insert_new_shared(Arc::clone(&shared));
+            }
+            if let Some(policy) = &mut self.memory_tiny_lfu {
                 policy.insert_new_shared(Arc::clone(&shared));
             }
             self.memory_order.push_back_if_absent_shared(shared);
@@ -3261,7 +3278,11 @@ impl CacheInner {
     }
 
     fn evict_memory_to_capacity_since(&mut self, eviction_started: Instant) {
-        while self.memory_bytes > self.memory_capacity_bytes {
+        self.evict_memory_to_limit_since(self.memory_capacity_bytes, eviction_started);
+    }
+
+    fn evict_memory_to_limit_since(&mut self, limit: usize, eviction_started: Instant) {
+        while self.memory_bytes > limit {
             let before = self.memory_bytes;
             let Some((victim, reason, pinned_skips)) = self.select_memory_eviction_victim() else {
                 self.stats.eviction_pinned_skips =
@@ -3454,14 +3475,14 @@ impl CacheInner {
         }
     }
 
-    fn two_queue_memory_victim<'a>(
+    fn ordered_memory_victim<'a>(
         &self,
-        policy: &'a ReplacementTwoQueue,
+        order: impl Iterator<Item = &'a CacheKey>,
     ) -> Option<(&'a CacheKey, EvictionReason, u64)> {
         let now = CoarseClock::now_millis();
         let mut first = None;
         let mut pinned = 0;
-        for (index, key) in policy.eviction_order().enumerate() {
+        for (index, key) in order.enumerate() {
             if index >= EVICTION_CANDIDATE_WINDOW && first.is_some() {
                 break;
             }
@@ -3481,7 +3502,11 @@ impl CacheInner {
 
     fn select_memory_eviction_victim(&mut self) -> Option<(CacheKey, EvictionReason, u64)> {
         if let Some(policy) = &self.memory_two_queue {
-            return self.two_queue_memory_victim(policy)
+            return self.ordered_memory_victim(policy.eviction_order())
+                .map(|(key, reason, pinned)| (key.clone(), reason, pinned));
+        }
+        if let Some(policy) = &self.memory_tiny_lfu {
+            return self.ordered_memory_victim(policy.eviction_order())
                 .map(|(key, reason, pinned)| (key.clone(), reason, pinned));
         }
         match self.memory_replacement_policy {
@@ -3515,11 +3540,17 @@ impl CacheInner {
         if let Some(policy) = &mut self.memory_two_queue {
             policy.remove(key);
         }
+        if let Some(policy) = &mut self.memory_tiny_lfu {
+            policy.remove(key);
+        }
     }
 
     fn clear_memory_order(&mut self) {
         self.memory_order.clear();
         if let Some(policy) = &mut self.memory_two_queue {
+            policy.clear();
+        }
+        if let Some(policy) = &mut self.memory_tiny_lfu {
             policy.clear();
         }
     }
