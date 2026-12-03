@@ -3576,9 +3576,7 @@ impl StorageEngineRocksDb {
                 let (key, value) = item.map_err(|err| CacheError::RocksDb(err.to_string()))?;
                 let key = str::from_utf8(&key)
                     .map_err(|_| CacheError::CorruptBlock("rocksdb key is not utf8".into()))?;
-                let mut view = StringViewBuffer::new(value.len());
-                view.SetKey(key);
-                view.cache_block_expiry = cache_block_expiry(&value)?;
+                let view = StringViewBuffer::from_cache_block(key, &value)?;
                 callback(key, view);
             }
         }
@@ -3610,9 +3608,7 @@ impl StorageEngineRocksDb {
                 let (key, value) = item.map_err(|err| CacheError::RocksDb(err.to_string()))?;
                 let key = str::from_utf8(&key)
                     .map_err(|_| CacheError::CorruptBlock("rocksdb key is not utf8".into()))?;
-                let mut view = StringViewBuffer::new(value.len());
-                view.SetKey(key);
-                view.cache_block_expiry = cache_block_expiry(&value)?;
+                let view = StringViewBuffer::from_cache_block(key, &value)?;
                 if !callback(key, view) {
                     break;
                 }
@@ -5022,6 +5018,21 @@ pub struct StringViewBuffer {
     cache_block_expiry: Option<u64>,
 }
 
+#[cfg(test)]
+#[test]
+fn external_ssd_recovery_view_preserves_timed_and_legacy_metadata() {
+    let timed = frame_cache_block_with_expiry(3, CACHE_CODEC_RAW, b"abc", Some(1234));
+    let view = StringViewBuffer::from_cache_block("entry", &timed).unwrap();
+    assert_eq!(view.key(), "entry");
+    assert_eq!(view.size(), timed.len());
+    assert_eq!(view.cache_block_expiry, Some(1234));
+    assert_eq!(StringViewBuffer::from_cache_block("legacy", b"abc").unwrap().cache_block_expiry, None);
+    assert!(matches!(
+        StringViewBuffer::from_cache_block("truncated", &timed[..CACHE_EXPIRY_HEADER_LEN - 1]),
+        Err(CacheError::CorruptBlock(_))
+    ));
+}
+
 impl StringViewBuffer {
     pub fn new(size: usize) -> Self {
         Self {
@@ -5029,6 +5040,17 @@ impl StringViewBuffer {
             size,
             cache_block_expiry: None,
         }
+    }
+
+    /// Build an SSD recovery view from MatrixCache's encoded block bytes.
+    ///
+    /// Reads expiry metadata without decoding or copying the payload.
+    pub fn from_cache_block(key: impl Into<String>, block: &[u8]) -> Result<Self, CacheError> {
+        Ok(Self {
+            key: key.into(),
+            size: block.len(),
+            cache_block_expiry: cache_block_expiry(block)?,
+        })
     }
 
     pub fn key(&self) -> &str {
