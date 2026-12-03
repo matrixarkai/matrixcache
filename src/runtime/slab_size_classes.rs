@@ -11,6 +11,28 @@ impl SlabSizeClasses {
     pub const SLAB_BYTES: usize = 4 * 1024 * 1024;
     const ALIGNMENT: usize = 8;
 
+    /// Build a pool's class table from explicit slot sizes, sorted and deduplicated.
+    pub fn from_sizes(sizes: impl IntoIterator<Item = usize>) -> Result<Self, CacheError> {
+        let mut sizes: Vec<_> = sizes.into_iter().collect();
+        if sizes.is_empty()
+            || sizes.iter().any(|&size| {
+                !(64..=Self::SLAB_BYTES).contains(&size) || !size.is_multiple_of(Self::ALIGNMENT)
+            })
+        {
+            return Err(CacheError::InvalidConfig(
+                "invalid explicit slab size classes".into(),
+            ));
+        }
+        sizes.sort_unstable();
+        sizes.dedup();
+        Ok(Self { sizes })
+    }
+
+    /// The ordered slot sizes configured for this pool.
+    pub fn sizes(&self) -> &[usize] {
+        &self.sizes
+    }
+
     /// Generate increasing slot sizes. When `reduce_fragmentation` is enabled,
     /// maximize each slot without reducing the slab's slot count.
     pub fn generate(
@@ -71,6 +93,20 @@ impl SlabSizeClasses {
             .get(self.sizes.partition_point(|&size| size < required_bytes))
             .copied()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_slab_classes_select_exact_and_next_larger_slots() {
+    let classes = SlabSizeClasses::from_sizes([4544, 72, 4096, 4096]).unwrap();
+    assert_eq!(classes.sizes(), &[72, 4096, 4544]);
+    assert_eq!(classes.slot_size(4096), Some(4096));
+    assert_eq!(classes.slot_size(4097), Some(4544));
+    assert_eq!(classes.slot_size(4545), None);
+    assert!(SlabSizeClasses::from_sizes([]).is_err());
+    assert!(SlabSizeClasses::from_sizes([63]).is_err());
+    assert!(SlabSizeClasses::from_sizes([4097]).is_err());
+    assert!(SlabSizeClasses::from_sizes([SlabSizeClasses::SLAB_BYTES + 8]).is_err());
 }
 
 #[cfg(test)]
