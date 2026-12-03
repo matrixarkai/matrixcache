@@ -5270,6 +5270,28 @@ impl MultiLayerCache {
         &self,
         key: &CacheKey,
     ) -> Result<Option<SharedCacheReadResult>, CacheError> {
+        self.get_owned_with_tier(key, |payload| Arc::clone(payload.shared()), |value| value)
+    }
+
+    /// Return owning bytes and the original serving tier, retaining a DRAM slab slot on a hit.
+    pub fn get_bytes_with_tier(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Option<(bytes::Bytes, CacheReadTier)>, CacheError> {
+        self.get_owned_with_tier(key, MemoryPayload::bytes, bytes::Bytes::from_owner)
+    }
+
+    fn get_owned_with_tier<T: AsRef<[u8]>>(
+        &self,
+        key: &CacheKey,
+        view_memory: impl FnOnce(&MemoryPayload) -> T,
+        view_shared: impl FnOnce(Arc<[u8]>) -> T,
+    ) -> Result<Option<(T, CacheReadTier)>, CacheError> {
+        enum Resident<T> {
+            Memory(T, HitOutcome),
+            Pmem(Arc<[u8]>, Option<HitOutcome>),
+        }
+
         self.emit_access_record(CacheAccessRecordKind::Get, key);
         let started = Instant::now();
         let now_millis = CoarseClock::now_millis();
@@ -5284,18 +5306,18 @@ impl MultiLayerCache {
                 None
             } else {
                 if let Some(resident) = inner.memory.get(key) {
-                    let value = Arc::clone(resident.value.shared());
+                    let value = view_memory(&resident.value);
                     inner.reconfigure_refresh_window(now_millis);
                     let outcome = inner.record_known_memory_hit_shared_at(
                         key,
                         resident.meta.as_ref(),
                         now_millis,
                     );
-                    Some((value, CacheReadTier::Memory, Some(outcome)))
+                    Some(Resident::Memory(value, outcome))
                 } else if let Some(resident) = inner.pmem.get(key) {
                     let value = Arc::clone(&resident.value);
                     if inner.pmem_should_refill_memory(value.len()) {
-                        Some((value, CacheReadTier::Pmem, None))
+                        Some(Resident::Pmem(value, None))
                     } else {
                         inner.reconfigure_refresh_window(now_millis);
                         let outcome = inner.record_known_hit_shared_occurrences_at(
@@ -5304,7 +5326,7 @@ impl MultiLayerCache {
                             1,
                             now_millis,
                         );
-                        Some((value, CacheReadTier::Pmem, Some(outcome)))
+                        Some(Resident::Pmem(value, Some(outcome)))
                     }
                 } else if !inner.ssd_store.holds_blocks() {
                     inner.record_shared_read_miss(started);
@@ -5333,25 +5355,28 @@ impl MultiLayerCache {
             return Ok(None);
         }
 
-        if let Some((value, tier, hit_outcome)) = probe {
-            // Resident reads that do not promote need only atomic accounting
-            // after the probe. Keep it outside the cache lock so writers are
-            // not delayed by histogram updates.
-            if hit_outcome.is_some() {
-                let micros = elapsed_micros(started);
-                if matches!(tier, CacheReadTier::Memory) {
-                    self.read_counters
-                        .record_shared_memory_hit_latencies(micros, 1);
-                } else {
-                    self.read_counters
-                        .record_shared_pmem_hit_latencies(micros, 1);
+        match probe {
+            Some(Resident::Memory(value, outcome)) => {
+                self.read_counters.record_shared_memory_hit_latencies(elapsed_micros(started), 1);
+                match outcome {
+                    HitOutcome::Accounted => {}
+                    HitOutcome::NeedsAccessOrderRefresh => {
+                        let mut inner = self.inner.write().expect("cache lock poisoned");
+                        inner.refresh_access_order(key);
+                    }
+                    HitOutcome::NeedsMetadata => {
+                        let mut inner = self.inner.write().expect("cache lock poisoned");
+                        if inner.memory.contains_key(key) {
+                            inner.record_hit(key, value.as_ref().len());
+                        }
+                    }
                 }
+                return Ok(Some((value, CacheReadTier::Memory)));
             }
-            let length = value.len();
-            match tier {
-                CacheReadTier::Memory => {
-                    let outcome = hit_outcome
-                        .expect("the memory probe always records its hit outcome");
+            Some(Resident::Pmem(value, hit_outcome)) => {
+                let length = value.len();
+                if let Some(outcome) = hit_outcome {
+                    self.read_counters.record_shared_pmem_hit_latencies(elapsed_micros(started), 1);
                     match outcome {
                         HitOutcome::Accounted => {}
                         HitOutcome::NeedsAccessOrderRefresh => {
@@ -5360,32 +5385,12 @@ impl MultiLayerCache {
                         }
                         HitOutcome::NeedsMetadata => {
                             let mut inner = self.inner.write().expect("cache lock poisoned");
-                            if inner.memory.contains_key(key) {
+                            if inner.pmem_value(key).is_some_and(|current| Arc::ptr_eq(current, &value)) {
                                 inner.record_hit(key, length);
                             }
                         }
                     }
-                }
-                CacheReadTier::Pmem => {
-                    if let Some(outcome) = hit_outcome {
-                        match outcome {
-                            HitOutcome::Accounted => {}
-                            HitOutcome::NeedsAccessOrderRefresh => {
-                                let mut inner = self.inner.write().expect("cache lock poisoned");
-                                inner.refresh_access_order(key);
-                            }
-                            HitOutcome::NeedsMetadata => {
-                                let mut inner = self.inner.write().expect("cache lock poisoned");
-                                if inner
-                                    .pmem_value(key)
-                                    .is_some_and(|current| Arc::ptr_eq(current, &value))
-                                {
-                                    inner.record_hit(key, length);
-                                }
-                            }
-                        }
-                        return Ok(Some((value, tier)));
-                    }
+                } else {
                     let mut inner = self.inner.write().expect("cache lock poisoned");
                     inner.read_counters.pmem_hits.add(1);
                     inner.read_counters.shared_buffer_hits.add(1);
@@ -5396,9 +5401,9 @@ impl MultiLayerCache {
                     drop(inner);
                     self.drain_eviction_records();
                 }
-                CacheReadTier::Ssd => unreachable!("resident probe never returns SSD"),
+                return Ok(Some((view_shared(value), CacheReadTier::Pmem)));
             }
-            return Ok(Some((value, tier)));
+            None => {}
         }
 
         let (block, probe_epoch) = {
@@ -5446,7 +5451,7 @@ impl MultiLayerCache {
                             HitOutcome::NeedsMetadata => inner.record_hit(key, value.len()),
                         }
                     }
-                    return Ok(Some((value, CacheReadTier::Ssd)));
+                    return Ok(Some((view_shared(value), CacheReadTier::Ssd)));
                 }
                 let mut inner = self.inner.write().expect("cache lock poisoned");
                 inner.read_counters.disk_hits.add(1);
@@ -5470,7 +5475,7 @@ impl MultiLayerCache {
                 inner.record_refill_latency(started);
                 drop(inner);
                 self.drain_eviction_records();
-                Ok(Some((value, CacheReadTier::Ssd)))
+                Ok(Some((view_shared(value), CacheReadTier::Ssd)))
             }
             None => {
                 let inner = self.inner.read().expect("cache lock poisoned");
@@ -10772,6 +10777,18 @@ impl ShardedMultiLayerCache {
         Self::with_options(options, shard_count)
     }
 
+    /// Use the same caller-supplied DRAM slab pool for future admissions on every shard.
+    pub fn set_memory_slab_pool(
+        &self,
+        arena: Arc<SlabArena>,
+        pool: usize,
+    ) -> Result<(), CacheError> {
+        for shard in self.shards.iter() {
+            shard.set_memory_slab_pool(Arc::clone(&arena), pool)?;
+        }
+        Ok(())
+    }
+
     pub fn set_read_promotion_enabled(&self, pmem: bool, ssd: bool) {
         for shard in self.shards.iter() {
             shard.set_read_promotion_enabled(pmem, ssd);
@@ -12025,6 +12042,14 @@ impl ShardedMultiLayerCache {
     }
 
     /// Returns shared immutable bytes and the tier that served this read.
+    /// Return owning bytes and the original serving tier from the shard that owns the key.
+    pub fn get_bytes_with_tier(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Option<(bytes::Bytes, CacheReadTier)>, CacheError> {
+        self.shard_for_key(key).get_bytes_with_tier(key)
+    }
+
     pub fn get_shared_with_tier(
         &self,
         key: &CacheKey,

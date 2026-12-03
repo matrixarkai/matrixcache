@@ -15374,6 +15374,44 @@ mod tests {
     }
 
     #[test]
+    fn sharded_owning_reads_keep_dram_slab_values_and_report_the_serving_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(1 << 20, 0, 0)
+            .with_ssd_paths(vec![dir.path().to_path_buf()]);
+        let cache = ShardedMultiLayerCache::with_options(options, 2);
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::generate(72, capacity, 1.25, false).unwrap();
+        let pool = arena.add_pool("dram", capacity, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let keys = [CacheKey::string(0, "first"), CacheKey::string(1, "second")];
+        assert_ne!(cache.shard_index_for_key(&keys[0]), cache.shard_index_for_key(&keys[1]));
+        for key in &keys {
+            cache.put(key.clone(), b"payload".to_vec()).unwrap();
+            let (first, tier) = cache.get_bytes_with_tier(key).unwrap().unwrap();
+            let (second, _) = cache.get_bytes_with_tier(key).unwrap().unwrap();
+            assert_eq!(tier, CacheReadTier::Memory);
+            assert_eq!(first.as_ref(), b"payload");
+            assert_eq!(first.as_ptr(), second.as_ptr());
+            let inner = cache.shard_for_key(key).inner.read().unwrap();
+            let MemoryPayload::Slab(resident) = &inner.memory[key].value else {
+                panic!("each shard should admit values into the configured pool");
+            };
+            assert!(resident.shared.get().is_none());
+        }
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 2);
+
+        let ssd = MultiLayerCache::with_options(
+            CacheOptions::new(0, 0, 1 << 20).with_ssd_paths(vec![dir.path().join("ssd")]),
+        );
+        let key = CacheKey::string(0, "ssd");
+        ssd.put(key.clone(), b"cold".to_vec()).unwrap();
+        let (value, tier) = ssd.get_bytes_with_tier(&key).unwrap().unwrap();
+        assert_eq!(value.as_ref(), b"cold");
+        assert_eq!(tier, CacheReadTier::Ssd);
+    }
+
+    #[test]
     fn sharded_get_shared_batch_preserves_order() {
         let cache = ShardedMultiLayerCache::with_options(CacheOptions::new(1 << 20, 0, 0), 4);
         let first = CacheKey::string(1, "shared-sharded-a");
