@@ -2464,7 +2464,7 @@ impl CacheInner {
         // strongest evidence an entry is not the one-hit-wonder the insertion
         // point is there to filter out.
         if self.memory_two_queue.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, epoch))
-            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.contains(key))
+            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, epoch))
             || self.memory_replacement_policy == CacheReplacementPolicy::Lru
             || self.pmem_replacement_policy == CacheReplacementPolicy::Lru
             || self.ssd_replacement_policy == CacheReplacementPolicy::Lru
@@ -2501,7 +2501,7 @@ impl CacheInner {
         let seen_at = self.record_hit_metadata(key, block_bytes);
         let refresh_policy = self.memory_two_queue.as_ref()
             .is_some_and(|policy| policy.read_needs_refresh(key, CoarseClock::now_millis()))
-            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.contains(key));
+            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, CoarseClock::now_millis()));
         if !refresh_policy && !self.access_order_needs_refresh(seen_at) {
             return;
         }

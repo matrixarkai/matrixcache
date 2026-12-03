@@ -555,6 +555,8 @@ pub struct ReplacementTinyLfu {
     tiny_percent: usize,
     newcomer_wins_on_tie: bool,
     frequency: FrequencySketch,
+    refresh_millis: u64,
+    last_read_update: AHashMap<Arc<CacheKey>, u64>,
 }
 
 impl ReplacementTinyLfu {
@@ -565,6 +567,8 @@ impl ReplacementTinyLfu {
             tiny_percent,
             newcomer_wins_on_tie,
             frequency: FrequencySketch::with_capacity(entries),
+            refresh_millis: 0,
+            last_read_update: AHashMap::new(),
         })
     }
 
@@ -603,22 +607,46 @@ impl ReplacementTinyLfu {
     fn clear(&mut self) {
         self.tiny.clear();
         self.main.clear();
+        self.last_read_update.clear();
     }
 
     fn structure_bytes(&self) -> usize {
         self.tiny.footprint_bytes().1 + self.main.footprint_bytes().1
             + self.frequency.footprint_bytes()
+            + map_table_bytes(&self.last_read_update)
+    }
+
+    fn read_needs_refresh(&self, key: &CacheKey, now: u64) -> bool {
+        self.last_read_update.get(key)
+            .map_or_else(|| self.contains(key), |last| now.saturating_sub(*last) >= self.refresh_millis)
     }
 
     pub fn record_access(&mut self, key: &CacheKey) -> bool {
+        self.record_access_at(key, CoarseClock::now_millis())
+    }
+
+    fn record_access_at(&mut self, key: &CacheKey, now: u64) -> bool {
+        if self.refresh_millis != 0 && self.last_read_update.get(key)
+            .is_some_and(|last| now.saturating_sub(*last) < self.refresh_millis)
+        {
+            return false;
+        }
         if !(self.tiny.move_to_back(key) || self.main.move_to_back(key)) {
             return false;
+        }
+        if self.refresh_millis != 0 {
+            if let Some(last) = self.last_read_update.get_mut(key) {
+                *last = now;
+            } else if let Some(shared) = self.tiny.shared_handle(key).or_else(|| self.main.shared_handle(key)) {
+                self.last_read_update.insert(shared, now);
+            }
         }
         self.frequency.record(key);
         true
     }
 
     pub fn remove(&mut self, key: &CacheKey) -> bool {
+        self.last_read_update.remove(key);
         self.tiny.remove(key) || self.main.remove(key)
     }
 
@@ -673,6 +701,26 @@ fn tiny_lfu_tie_setting_changes_window_membership() {
         assert!(queues.tiny.contains(if newcomer_wins { &old } else { &new }));
         assert!(queues.main.contains(if newcomer_wins { &new } else { &old }));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_refresh_counts_the_first_read_and_the_boundary() {
+    let key = CacheKey::string(0, "refresh");
+    let mut queues = ReplacementTinyLfu::new(128, 20, true).unwrap();
+    queues.refresh_millis = 100;
+    assert!(!queues.read_needs_refresh(&key, 1));
+    assert!(queues.insert(key.clone()));
+    assert!(queues.record_access_at(&key, 1));
+    assert_eq!(queues.frequency.estimate(&key), 2);
+    assert!(!queues.record_access_at(&key, 100));
+    assert_eq!(queues.frequency.estimate(&key), 2);
+    assert!(queues.record_access_at(&key, 101));
+    assert_eq!(queues.frequency.estimate(&key), 3);
+    assert!(queues.remove(&key));
+    assert!(queues.insert(key.clone()));
+    assert!(queues.record_access_at(&key, 102));
+    assert_eq!(queues.frequency.estimate(&key), 5);
 }
 
 #[cfg(test)]
