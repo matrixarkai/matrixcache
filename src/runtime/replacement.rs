@@ -2000,6 +2000,40 @@ fn segmented_slab_maintenance_releases_only_the_draining_class() {
     assert!(arena.allocate(pool, 4096, b"available").is_ok());
 }
 
+#[cfg(test)]
+#[test]
+fn slab_rebalance_worker_drains_its_arena_without_releasing_held_slots() {
+    use std::time::{Duration, Instant};
+
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = Arc::new(SlabArena::new(bytes));
+    let other = Arc::new(SlabArena::new(bytes));
+    let target = arena.add_pool("target", bytes, classes.clone()).unwrap();
+    let unrelated = other.add_pool("unrelated", bytes, classes).unwrap();
+    arena.set_pool_class_rebalancing(target, true).unwrap();
+    other.set_pool_class_rebalancing(unrelated, true).unwrap();
+    let policy = Arc::new(ConcurrentReplacementSlru::with_num_segments(bytes, 2));
+    policy.init().unwrap();
+    policy.put(CacheBuffer::from_slab("victim", arena.allocate(target, 72, b"held").unwrap()));
+    policy.put(CacheBuffer::from_slab("other", other.allocate(unrelated, 72, b"other").unwrap()));
+    let held = policy.get("victim").unwrap();
+    assert!(arena.allocate(target, 4096, b"large").is_err());
+    assert!(other.allocate(unrelated, 4096, b"large").is_err());
+    let worker = policy.start_slab_rebalance_worker(&arena, Duration::from_millis(1)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while policy.peek("victim").is_some() {
+        assert!(Instant::now() < deadline, "maintenance did not evict the donor entry");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(worker);
+    assert_eq!(policy.peek("other").unwrap().data(), b"other");
+    assert_eq!(held.data(), b"held");
+    assert!(arena.allocate(target, 4096, b"blocked").is_err());
+    drop(held);
+    assert!(arena.allocate(target, 4096, b"released").is_ok());
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplacementPolicyBase {
     capacity: usize,
@@ -2459,8 +2493,12 @@ impl ReplacementSlru {
     /// Evict entries on slabs marked for pool transfer or class reassignment.
     /// Detached handles continue to own their slots until they are dropped.
     pub fn evict_draining_slab_entries(&mut self) -> usize {
+        self.evict_selected_slab_entries(CacheBuffer::is_on_draining_slab)
+    }
+
+    fn evict_selected_slab_entries(&mut self, select: impl Fn(&CacheBuffer) -> bool) -> usize {
         let keys: Vec<_> = self.index.iter()
-            .filter(|(_, entry)| entry.buffer.is_on_draining_slab())
+            .filter(|(_, entry)| select(&entry.buffer))
             .map(|(key, _)| Arc::clone(key))
             .collect();
         keys.into_iter().filter_map(|key| self.evict_key(&key)).count()
@@ -3191,7 +3229,64 @@ pub struct ConcurrentReplacementSlru {
     bytes_each_segment: usize,
 }
 
+/// A periodic slab maintenance task. Dropping it stops the worker.
+#[must_use = "keep the worker handle alive to continue slab maintenance"]
+pub struct SlabRebalanceWorker {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SlabRebalanceWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
 impl ConcurrentReplacementSlru {
+    /// Periodically evict entries on draining slabs owned by this arena.
+    /// The worker exits when the cache or arena is dropped.
+    pub fn start_slab_rebalance_worker(
+        self: &Arc<Self>,
+        arena: &Arc<SlabArena>,
+        interval: std::time::Duration,
+    ) -> Result<SlabRebalanceWorker, CacheError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let interval = interval.max(std::time::Duration::from_millis(1));
+        let cache = Arc::downgrade(self);
+        let arena = Arc::downgrade(arena);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new().name("matrixcache-slab-rebalance".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let (Some(cache), Some(arena)) = (cache.upgrade(), arena.upgrade()) else {
+                        break;
+                    };
+                    if arena.has_draining_slabs() {
+                        for segment in &cache.segments {
+                            if worker_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            cache.lock(segment).evict_selected_slab_entries(|buffer| {
+                                buffer.is_on_draining_slab_in(&arena)
+                            });
+                        }
+                    }
+                    drop(arena);
+                    drop(cache);
+                    std::thread::park_timeout(interval);
+                }
+            })?;
+        Ok(SlabRebalanceWorker { stop, thread: Some(thread) })
+    }
+
     /// Sweep each segment for entries backed by draining slabs.
     pub fn evict_draining_slab_entries(&self) -> usize {
         self.segments.iter()

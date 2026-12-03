@@ -1012,6 +1012,11 @@ fn coalesce_storage_delete_keys(keys: &[String]) -> Vec<String> {
 }
 
 impl CacheBuffer {
+    fn is_on_draining_slab_in(&self, arena: &SlabArena) -> bool {
+        matches!(&self.value, CacheBufferValue::Slab(value)
+            if value.belongs_to(arena) && value.is_on_draining_slab())
+    }
+
     fn is_on_draining_slab(&self) -> bool {
         match &self.value {
             CacheBufferValue::Slab(value) => value.is_on_draining_slab(),
