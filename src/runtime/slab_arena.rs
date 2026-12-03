@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+/// Shared physical slabs with separately tracked pool targets and assignments.
+pub struct SlabArena {
+    state: Arc<Mutex<SlabArenaState>>,
+}
+
+#[derive(Default)]
+struct SlabArenaState {
+    unreserved: usize,
+    slab_limit: usize,
+    pools: Vec<SlabPoolState>,
+    slabs: Vec<AllocationSlab>,
+}
+
+struct SlabPoolState {
+    name: String,
+    classes: SlabSizeClasses,
+    target_bytes: usize,
+    assigned_slabs: usize,
+}
+
+struct AllocationSlab {
+    pool: usize,
+    slot_bytes: usize,
+    unallocated: bytes::BytesMut,
+    next_slot: usize,
+    free: Vec<(usize, bytes::BytesMut)>,
+}
+
+impl AllocationSlab {
+    fn is_empty(&self) -> bool {
+        self.next_slot == self.free.len()
+    }
+
+    fn reset(&mut self, pool: usize, slot_bytes: usize) {
+        debug_assert!(self.is_empty());
+        if !self.free.is_empty() {
+            let mut free = std::mem::take(&mut self.free);
+            free.sort_unstable_by_key(|(index, _)| *index);
+            let mut released = free.into_iter().map(|(_, bytes)| bytes);
+            let mut whole = released.next().expect("nonempty free list");
+            for slot in released {
+                assert!(
+                    whole.try_unsplit(slot).is_ok(),
+                    "slab slots must be adjacent"
+                );
+            }
+            assert!(
+                whole
+                    .try_unsplit(std::mem::take(&mut self.unallocated))
+                    .is_ok(),
+                "slab tail must follow its slots"
+            );
+            self.unallocated = whole;
+        }
+        self.pool = pool;
+        self.slot_bytes = slot_bytes;
+        self.next_slot = 0;
+    }
+}
+
+/// Reference-counted lifetime for an immutable payload in an allocation slot.
+#[derive(Clone)]
+pub struct SlabAllocation(Arc<SlabSlot>);
+
+struct SlabSlot {
+    state: Arc<Mutex<SlabArenaState>>,
+    allocation: OwnedSlabSlot,
+    payload_bytes: usize,
+}
+
+struct OwnedSlabSlot {
+    slab: usize,
+    slot: usize,
+    bytes: bytes::BytesMut,
+    slot_bytes: usize,
+}
+
+impl SlabAllocation {
+    pub fn slot_bytes(&self) -> usize {
+        self.0.allocation.slot_bytes
+    }
+
+    pub fn copy_payload(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+
+    /// Borrow the immutable payload while this handle keeps the slot live.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0.allocation.bytes[..self.0.payload_bytes]
+    }
+
+    /// Copy the payload into caller-owned memory without allocating a buffer.
+    pub fn copy_payload_into(&self, output: &mut [u8]) -> Result<usize, CacheError> {
+        let slot = &self.0;
+        let destination = output
+            .get_mut(..slot.payload_bytes)
+            .ok_or(CacheError::CapacityExceeded)?;
+        destination.copy_from_slice(self.as_slice());
+        Ok(slot.payload_bytes)
+    }
+}
+
+impl Drop for SlabSlot {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().expect("slab arena lock poisoned");
+        state.release(&mut self.allocation);
+    }
+}
+
+impl SlabArena {
+    pub fn new(capacity_bytes: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SlabArenaState::new(capacity_bytes))),
+        }
+    }
+
+    pub fn add_pool(
+        &self,
+        name: &str,
+        target_bytes: usize,
+        classes: SlabSizeClasses,
+    ) -> Result<usize, CacheError> {
+        self.state
+            .lock()
+            .expect("slab arena lock poisoned")
+            .add_pool(name, target_bytes, classes)
+    }
+
+    pub fn pool_id(&self, name: &str) -> Option<usize> {
+        self.state
+            .lock()
+            .expect("slab arena lock poisoned")
+            .pools
+            .iter()
+            .position(|pool| pool.name == name)
+    }
+
+    /// Change both targets under one lock. Assignment can change later under pressure.
+    pub fn transfer(
+        &self,
+        donor: usize,
+        receiver: usize,
+        bytes: usize,
+    ) -> Result<bool, CacheError> {
+        let mut state = self.state.lock().expect("slab arena lock poisoned");
+        let donor_bytes = state
+            .pools
+            .get(donor)
+            .ok_or(CacheError::NotFound)?
+            .target_bytes;
+        let receiver_bytes = state
+            .pools
+            .get(receiver)
+            .ok_or(CacheError::NotFound)?
+            .target_bytes;
+        if bytes > donor_bytes {
+            return Ok(false);
+        }
+        if donor != receiver {
+            state.pools[donor].target_bytes = donor_bytes - bytes;
+            state.pools[receiver].target_bytes = receiver_bytes + bytes;
+        }
+        Ok(true)
+    }
+
+    /// Return the configured byte target and the number of physically assigned slabs.
+    pub fn pool_usage(&self, pool: usize) -> Option<(usize, usize)> {
+        let state = self.state.lock().expect("slab arena lock poisoned");
+        state
+            .pools
+            .get(pool)
+            .map(|pool| (pool.target_bytes, pool.assigned_slabs))
+    }
+
+    pub fn allocate(
+        &self,
+        pool: usize,
+        required_bytes: usize,
+        payload: &[u8],
+    ) -> Result<SlabAllocation, CacheError> {
+        let mut allocation = self
+            .state
+            .lock()
+            .expect("slab arena lock poisoned")
+            .reserve(pool, required_bytes.max(payload.len()))?;
+        allocation.bytes[..payload.len()].copy_from_slice(payload);
+        Ok(SlabAllocation(Arc::new(SlabSlot {
+            state: Arc::clone(&self.state),
+            allocation,
+            payload_bytes: payload.len(),
+        })))
+    }
+}
+
+impl SlabArenaState {
+    fn new(capacity_bytes: usize) -> Self {
+        let slab_limit = capacity_bytes / SlabSizeClasses::SLAB_BYTES;
+        Self {
+            unreserved: slab_limit * SlabSizeClasses::SLAB_BYTES,
+            slab_limit,
+            ..Self::default()
+        }
+    }
+
+    fn add_pool(
+        &mut self,
+        name: &str,
+        target_bytes: usize,
+        classes: SlabSizeClasses,
+    ) -> Result<usize, CacheError> {
+        if name.is_empty() || self.pools.iter().any(|pool| pool.name == name) {
+            return Err(CacheError::InvalidConfig(
+                "slab pool name must be nonempty and unique".into(),
+            ));
+        }
+        self.unreserved = self
+            .unreserved
+            .checked_sub(target_bytes)
+            .ok_or(CacheError::CapacityExceeded)?;
+        let pool = self.pools.len();
+        self.pools.push(SlabPoolState {
+            name: name.to_owned(),
+            classes,
+            target_bytes,
+            assigned_slabs: 0,
+        });
+        Ok(pool)
+    }
+
+    fn reserve(&mut self, pool: usize, required_bytes: usize) -> Result<OwnedSlabSlot, CacheError> {
+        let target = self.pools.get(pool).ok_or(CacheError::NotFound)?;
+        let slot_bytes = target
+            .classes
+            .slot_size(required_bytes)
+            .ok_or(CacheError::CapacityExceeded)?;
+        let slots_per_slab = SlabSizeClasses::SLAB_BYTES / slot_bytes;
+        let reusable = self.slabs.iter().position(|slab| {
+            slab.pool == pool
+                && slab.slot_bytes == slot_bytes
+                && (!slab.free.is_empty() || slab.next_slot < slots_per_slab)
+        });
+        let slab_id = if let Some(slab) = reusable {
+            slab
+        } else if let Some(empty) = self
+            .slabs
+            .iter()
+            .position(|slab| slab.pool == pool && slab.is_empty())
+        {
+            self.slabs[empty].reset(pool, slot_bytes);
+            empty
+        } else {
+            if target.assigned_slabs >= target.target_bytes / SlabSizeClasses::SLAB_BYTES {
+                return Err(CacheError::CapacityExceeded);
+            }
+            let slab_id = self.claim_slab(pool, slot_bytes)?;
+            self.pools[pool].assigned_slabs += 1;
+            slab_id
+        };
+        let slab = &mut self.slabs[slab_id];
+        let (slot, bytes) = slab.free.pop().unwrap_or_else(|| {
+            let slot = slab.next_slot;
+            slab.next_slot += 1;
+            (slot, slab.unallocated.split_to(slot_bytes))
+        });
+        Ok(OwnedSlabSlot {
+            slab: slab_id,
+            slot,
+            bytes,
+            slot_bytes,
+        })
+    }
+
+    fn release(&mut self, slot: &mut OwnedSlabSlot) {
+        let bytes = std::mem::take(&mut slot.bytes);
+        self.slabs[slot.slab].free.push((slot.slot, bytes));
+    }
+
+    fn claim_slab(&mut self, pool: usize, slot_bytes: usize) -> Result<usize, CacheError> {
+        if self.slabs.len() < self.slab_limit {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(SlabSizeClasses::SLAB_BYTES)
+                .map_err(|_| CacheError::CapacityExceeded)?;
+            bytes.resize(SlabSizeClasses::SLAB_BYTES, 0);
+            let unallocated = bytes::Bytes::from(bytes)
+                .try_into_mut()
+                .expect("new slab backing is uniquely owned");
+            let slab = self.slabs.len();
+            self.slabs.push(AllocationSlab {
+                pool,
+                slot_bytes,
+                unallocated,
+                next_slot: 0,
+                free: Vec::new(),
+            });
+            return Ok(slab);
+        }
+        let slab_id = self
+            .slabs
+            .iter()
+            .position(|slab| {
+                let owner = &self.pools[slab.pool];
+                slab.is_empty()
+                    && owner.assigned_slabs > owner.target_bytes / SlabSizeClasses::SLAB_BYTES
+            })
+            .ok_or(CacheError::CapacityExceeded)?;
+        let slab = &mut self.slabs[slab_id];
+        self.pools[slab.pool].assigned_slabs -= 1;
+        slab.reset(pool, slot_bytes);
+        Ok(slab_id)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_reassembles_owned_slots_without_reallocating_the_slab() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let pool = arena.add_pool("borrowed", bytes, classes).unwrap();
+    let first = arena.allocate(pool, 72, b"first").unwrap();
+    let origin = first.as_slice().as_ptr();
+    let held = first.clone();
+    let payload = held.as_slice();
+    let second = arena.allocate(pool, 72, payload).unwrap();
+    drop(first);
+    assert_eq!(payload, b"first");
+    assert_eq!(second.as_slice(), b"first");
+    drop(held);
+    drop(second);
+    let whole = arena.allocate(pool, bytes, b"whole").unwrap();
+    assert_eq!(whole.as_slice().as_ptr(), origin);
+    assert_eq!(whole.as_slice(), b"whole");
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_transfers_physical_capacity_after_retained_handles_drop() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(2 * bytes);
+    let donor = arena.add_pool("donor", bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", bytes, classes).unwrap();
+    let source = arena.allocate(donor, bytes, b"donor").unwrap();
+    let held = source.clone();
+    let receiver_first = arena.allocate(receiver, bytes, b"first").unwrap();
+    assert!(arena.transfer(donor, receiver, 0).unwrap());
+    assert!(!arena.transfer(donor, receiver, bytes + 1).unwrap());
+    assert!(matches!(
+        arena.transfer(donor, usize::MAX, 0),
+        Err(CacheError::NotFound)
+    ));
+    assert_eq!(arena.pool_usage(donor), Some((bytes, 1)));
+    assert_eq!(arena.pool_usage(receiver), Some((bytes, 1)));
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    assert_eq!(arena.pool_usage(donor), Some((0, 1)));
+    assert_eq!(arena.pool_usage(receiver), Some((2 * bytes, 1)));
+    drop(source);
+    assert!(matches!(
+        arena.allocate(receiver, bytes, b"next"),
+        Err(CacheError::CapacityExceeded)
+    ));
+    assert_eq!(held.copy_payload(), b"donor");
+    let mut output = [0; 6];
+    assert!(matches!(
+        held.copy_payload_into(&mut output[..4]),
+        Err(CacheError::CapacityExceeded)
+    ));
+    assert_eq!(held.copy_payload_into(&mut output).unwrap(), 5);
+    assert_eq!(&output, b"donor\0");
+    drop(held);
+    let receiver_second = arena.allocate(receiver, bytes, b"next").unwrap();
+    assert_eq!(arena.pool_usage(donor), Some((0, 0)));
+    assert_eq!(arena.pool_usage(receiver), Some((2 * bytes, 2)));
+    assert_eq!(receiver_first.copy_payload(), b"first");
+    assert_eq!(receiver_second.copy_payload(), b"next");
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_reuses_an_empty_slab_for_a_different_size_class() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(bytes);
+    let pool = arena
+        .add_pool(
+            "pool",
+            bytes,
+            SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap(),
+        )
+        .unwrap();
+    let small = arena.allocate(pool, 128, b"small").unwrap();
+    assert!(matches!(
+        arena.allocate(pool, 4096, b"large"),
+        Err(CacheError::CapacityExceeded)
+    ));
+    drop(small);
+    let large = arena.allocate(pool, 4096, b"large").unwrap();
+    assert_eq!(large.copy_payload(), b"large");
+    assert_eq!(arena.pool_usage(pool), Some((bytes, 1)));
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_keeps_size_classes_and_names_per_pool() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(2 * bytes);
+    let small = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let large = SlabSizeClasses::generate(256, bytes, 1.25, false).unwrap();
+    let first = arena.add_pool("small", bytes, small.clone()).unwrap();
+    assert!(arena.add_pool("small", bytes, small).is_err());
+    let second = arena.add_pool("large", bytes, large).unwrap();
+    assert_eq!(arena.pool_id("small"), Some(first));
+    assert_eq!(arena.pool_id("large"), Some(second));
+    assert_eq!(
+        arena.allocate(first, 104, b"item").unwrap().slot_bytes(),
+        120
+    );
+    assert_eq!(
+        arena.allocate(second, 104, b"item").unwrap().slot_bytes(),
+        256
+    );
+}
