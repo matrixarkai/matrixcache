@@ -388,6 +388,24 @@ mod cold_tier_migration_tests {
             self.0.lock().unwrap().get(key).cloned().ok_or(CacheError::NotFound)
         }
 
+        fn supports_borrowed_batches(&self) -> bool {
+            true
+        }
+
+        fn visit_values(
+            &self,
+            keys: &[&str],
+            visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+        ) -> Result<(), CacheError> {
+            let values = self.0.lock().unwrap();
+            for (position, key) in keys.iter().enumerate() {
+                if let Some(value) = values.get(*key) {
+                    visit(position, value)?;
+                }
+            }
+            Ok(())
+        }
+
         fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
             self.0.lock().unwrap().insert(key.to_owned(), value);
             Ok(())
@@ -409,6 +427,28 @@ mod cold_tier_migration_tests {
 
         fn visit(&self, _: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn external_shared_batch_captures_borrowed_hits_and_preserves_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 1 << 20)
+            .with_ssd_paths([dir.path().to_path_buf()]);
+        let store = Arc::new(ReclaimingStore::default());
+        let cache = MultiLayerCache::try_with_ssd_store(options, store.clone()).unwrap();
+        let hit = CacheKey::string(10, "hit");
+        let miss = CacheKey::string(10, "miss");
+        let encoded_key = CacheInner::inline_ssd_store_key(&hit);
+        store.put(CacheInner::inline_ssd_store_key_str(&encoded_key), b"borrowed".to_vec()).unwrap();
+        let inner = cache.inner.read().unwrap();
+        let mut values = inner.read_shared_ssd_probes(&[&miss, &hit, &hit]).unwrap();
+        let SharedSsdBatch::Captured(_) = &values else {
+            panic!("borrowed batches should capture values inside the visitor");
+        };
+        assert!(values.next().unwrap().is_none());
+        for value in values {
+            assert_eq!(value.unwrap().decode().unwrap().0.as_ref(), b"borrowed");
         }
     }
 

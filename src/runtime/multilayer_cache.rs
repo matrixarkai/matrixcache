@@ -3027,6 +3027,25 @@ pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
             Err(error) => Err(error),
         }).collect()
     }
+    /// Whether batch values can be lent without materializing an owned batch.
+    fn supports_borrowed_batches(&self) -> bool {
+        false
+    }
+
+    /// Lend each batch hit with its input position and skip misses.
+    fn visit_values(
+        &self,
+        keys: &[&str],
+        visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        for (position, value) in self.get_batch(keys)?.into_iter().enumerate() {
+            if let Some(value) = value {
+                visit(position, &value)?;
+            }
+        }
+        Ok(())
+    }
+
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError>;
     /// Store a batch in input order for repeated keys. A failed batch may
     /// already have stored some entries.
@@ -5427,7 +5446,7 @@ impl MultiLayerCache {
             let candidate_keys = keys
                 .iter()
                 .collect::<SmallVec<[&CacheKey; INLINE_BATCH_KEYS]>>();
-            let blocks = inner.read_ssd_blocks(&candidate_keys)?;
+            let blocks = inner.read_shared_ssd_probes(&candidate_keys)?;
             let hit_epoch = CoarseClock::now_millis();
             inner.reconfigure_refresh_window(hit_epoch);
             (blocks, hit_epoch)
@@ -5439,9 +5458,9 @@ impl MultiLayerCache {
             let Some(block) = block else {
                 continue;
             };
-            compressed_hits = compressed_hits
-                .saturating_add(u64::from(is_encoded_compressed_block(&block)));
-            results[position] = Some(T::from_hit(decode_cache_block_shared(&block)?, CacheReadTier::Ssd));
+            let (value, compressed) = block.decode()?;
+            compressed_hits = compressed_hits.saturating_add(u64::from(compressed));
+            results[position] = Some(T::from_hit(value, CacheReadTier::Ssd));
             disk_hits = disk_hits.saturating_add(1);
         }
         let misses = keys.len() as u64 - disk_hits;
@@ -5523,7 +5542,7 @@ impl MultiLayerCache {
                 .iter()
                 .collect::<SmallVec<[&CacheKey; INLINE_BATCH_KEYS]>>();
             (
-                inner.read_ssd_blocks(&candidate_keys)?,
+                inner.read_shared_ssd_probes(&candidate_keys)?,
                 inner.ssd_batch_probe_epoch(&candidate_keys),
             )
         };
@@ -5534,9 +5553,9 @@ impl MultiLayerCache {
             let Some(block) = block else {
                 continue;
             };
-            compressed_hits = compressed_hits
-                .saturating_add(u64::from(is_encoded_compressed_block(&block)));
-            results[position] = Some(T::from_hit(decode_cache_block_shared(&block)?, CacheReadTier::Ssd));
+            let (value, compressed) = block.decode()?;
+            compressed_hits = compressed_hits.saturating_add(u64::from(compressed));
+            results[position] = Some(T::from_hit(value, CacheReadTier::Ssd));
             disk_hits = disk_hits.saturating_add(1);
         }
         let misses = keys.len() as u64 - disk_hits;
@@ -5771,7 +5790,7 @@ impl MultiLayerCache {
         }
 
         if !ssd_candidates.is_empty() {
-            // Already a slice of references, which is what `read_ssd_blocks`
+            // Already a slice of references, which is what `read_shared_ssd_probes`
             // takes, so the positions resolve straight into it.
             let candidate_keys = ssd_candidates
                 .iter()
@@ -5785,7 +5804,7 @@ impl MultiLayerCache {
             let (blocks, probe_epoch, refill_disabled) = {
                 let inner = self.inner.read().expect("cache lock poisoned");
                 (
-                    inner.read_ssd_blocks(&candidate_keys)?,
+                    inner.read_shared_ssd_probes(&candidate_keys)?,
                     inner.ssd_batch_probe_epoch(&candidate_keys),
                     !inner.ssd_refill_enabled(),
                 )
@@ -5793,10 +5812,7 @@ impl MultiLayerCache {
             let mut decoded = Vec::with_capacity(ssd_candidates.len());
             for ((unique_position, started), block) in ssd_candidates.into_iter().zip(blocks) {
                 let decoded_block = match block {
-                    Some(block) => Some((
-                        decode_cache_block_shared(&block)?,
-                        is_encoded_compressed_block(&block),
-                    )),
+                    Some(block) => Some(block.decode()?),
                     None => None,
                 };
                 decoded.push((unique_position, started, decoded_block));

@@ -815,6 +815,22 @@ enum SsdReadProbe<T> {
 type SharedSsdProbe = SsdReadProbe<Arc<[u8]>>;
 type OwnedSsdProbe = SsdReadProbe<Vec<u8>>;
 
+enum SharedSsdBatch {
+    Owned(std::vec::IntoIter<Option<Vec<u8>>>),
+    Captured(std::vec::IntoIter<Option<SharedSsdProbe>>),
+}
+
+impl Iterator for SharedSsdBatch {
+    type Item = Option<SharedSsdProbe>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(values) => values.next().map(|value| value.map(SharedSsdProbe::Encoded)),
+            Self::Captured(values) => values.next(),
+        }
+    }
+}
+
 impl<T> SsdReadProbe<T> {
     fn capture_with(block: &[u8], raw: impl FnOnce(&[u8]) -> T) -> Result<Self, CacheError> {
         match uncompressed_block_payload(block)? {
@@ -1116,21 +1132,60 @@ impl CacheInner {
         self.read_ssd_blocks_with_cache_fill(keys, true)
     }
 
+    fn read_shared_ssd_probes(&self, keys: &[&CacheKey]) -> Result<SharedSsdBatch, CacheError> {
+        if let SsdTierStore::External { store, started: true, .. } = &self.ssd_store {
+            if store.supports_borrowed_batches() {
+                let (key_buffer, ranges) = Self::ssd_batch_store_key_ranges(keys);
+                let store_keys = ranges.iter().map(|range| &key_buffer[range.clone()])
+                    .collect::<SmallVec<[&str; INLINE_BATCH_KEYS]>>();
+                let mut probes = empty_batch_results(keys.len());
+                store.visit_values(&store_keys, &mut |position, bytes| {
+                    let key = keys.get(position).ok_or_else(|| {
+                        CacheError::InvalidConfig("SSD store visited an out-of-range batch position".into())
+                    })?;
+                    if !self.unindexed_timed_ssd_block(key, bytes) {
+                        probes[position] = Some(SharedSsdProbe::capture(bytes)?);
+                    }
+                    Ok(())
+                })?;
+                if self.legacy_block_files_possible() {
+                    for (probe, key) in probes.iter_mut().zip(keys) {
+                        if probe.is_none() {
+                            match fs::read(self.disk_path(key)) {
+                                Ok(block) if !self.unindexed_timed_ssd_block(key, &block) => {
+                                    *probe = Some(SharedSsdProbe::Encoded(block));
+                                }
+                                Ok(_) => {}
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => return Err(CacheError::Io(error)),
+                            }
+                        }
+                    }
+                }
+                return Ok(SharedSsdBatch::Captured(probes.into_iter()));
+            }
+        }
+        Ok(SharedSsdBatch::Owned(self.read_ssd_blocks(keys)?.into_iter()))
+    }
+
+    fn ssd_batch_store_key_ranges(
+        keys: &[&CacheKey],
+    ) -> (String, SmallVec<[std::ops::Range<usize>; INLINE_BATCH_KEYS]>) {
+        let mut buffer = String::with_capacity(keys.iter().map(|key| manifest_line_for_key_len(key, 0)).sum());
+        let mut ranges = SmallVec::new();
+        for key in keys {
+            let start = buffer.len();
+            append_manifest_line_for_key(&mut buffer, key, 0);
+            ranges.push(start..buffer.len());
+        }
+        (buffer, ranges)
+    }
+
     fn read_ssd_blocks_with_cache_fill(&self, keys: &[&CacheKey], fill_cache: bool) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         if !self.ssd_store.holds_blocks() {
             return Ok(empty_batch_results(keys.len()));
         }
-        let mut store_key_buffer = String::with_capacity(
-            keys.iter()
-                .map(|key| manifest_line_for_key_len(key, 0))
-                .sum(),
-        );
-        let mut store_key_ranges = SmallVec::<[std::ops::Range<usize>; INLINE_BATCH_KEYS]>::new();
-        for key in keys {
-            let start = store_key_buffer.len();
-            append_manifest_line_for_key(&mut store_key_buffer, key, 0);
-            store_key_ranges.push(start..store_key_buffer.len());
-        }
+        let (store_key_buffer, store_key_ranges) = Self::ssd_batch_store_key_ranges(keys);
         let store_keys = store_key_ranges
             .iter()
             .map(|range| &store_key_buffer[range.clone()])
