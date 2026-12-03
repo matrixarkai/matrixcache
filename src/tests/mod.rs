@@ -15793,6 +15793,27 @@ mod tests {
     }
 
     #[test]
+    fn detached_dram_payload_keeps_the_original_slab_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(1024, dir.path());
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::generate(72, capacity, 1.25, false).unwrap();
+        let pool = arena.add_pool("dram", capacity, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let key = CacheKey::string(1, "detached-slab");
+        cache.put_memory_only(key.clone(), b"slab".to_vec());
+        let original = cache.get_memory_bytes(&key).unwrap();
+        let detached = cache.inner.write().unwrap().take_resident(&key).unwrap();
+        assert_eq!(detached.as_ref().as_ptr(), original.as_ptr());
+        assert_eq!(detached.as_ref(), b"slab");
+        drop(original);
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 1);
+        drop(detached);
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 0);
+    }
+
+    #[test]
     fn dram_budget_charges_slab_padding_and_heap_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(144, dir.path());
@@ -21443,7 +21464,7 @@ mod tests {
                 .expect("the memory tier must hold the value"),
         );
         assert!(
-            inner.demote_memory_victim(&key, &held),
+            inner.demote_memory_victim(&key, &MemoryPayload::Heap(Arc::clone(&held))),
             "the persistent tier has room and the entry is not expired, so the demotion must \
              happen -- otherwise this test asserts nothing below"
         );

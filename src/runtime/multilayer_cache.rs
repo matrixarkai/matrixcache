@@ -1443,7 +1443,7 @@ impl CacheInner {
     /// is the same entry, with the same expiry and the same hit history. An
     /// SSD eviction throwing that away was a real bug, and this is the same
     /// moment one tier up.
-    fn take_resident(&mut self, key: &CacheKey) -> Option<Arc<[u8]>> {
+    fn take_resident(&mut self, key: &CacheKey) -> Option<MemoryPayload> {
         self.note_ssd_probe_mutation(key);
         let (held, resident) = self.memory.remove_entry(key)?;
         self.memory_slot_padding_bytes -= resident.value.slot_padding_bytes();
@@ -1455,7 +1455,7 @@ impl CacheInner {
                 self.metadata.insert(held, meta);
             }
         }
-        Some(resident.value.into_shared())
+        Some(resident.value)
     }
 
     fn make_pmem_resident(
@@ -1985,14 +1985,6 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => Arc::ptr_eq(value, candidate),
             Self::Slab(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
-        }
-    }
-
-    fn into_shared(self) -> Arc<[u8]> {
-        match self {
-            Self::Heap(value) => value,
-            Self::Slab(value) => value.shared.into_inner()
-                .unwrap_or_else(|| Arc::from(value.bytes.as_ref())),
         }
     }
 
@@ -15474,7 +15466,7 @@ impl MultiLayerCache {
                 inner.record_eviction_with_value(
                     CacheTier::Memory,
                     key,
-                    || value.to_vec(),
+                    || value.as_ref().to_vec(),
                     CacheRemovalCause::Evicted,
                 );
             }
@@ -15558,7 +15550,7 @@ impl MultiLayerCache {
                 inner.record_eviction_with_value(
                     CacheTier::Memory,
                     key,
-                    || value.to_vec(),
+                    || value.as_ref().to_vec(),
                     CacheRemovalCause::Evicted,
                 );
             }

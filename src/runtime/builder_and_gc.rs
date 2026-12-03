@@ -2070,7 +2070,7 @@ impl CacheInner {
             self.memory_bytes = self.memory_bytes.saturating_sub(value.len());
             self.stats.memory_bytes = self.memory_bytes as u64;
             if notifying {
-                departing = Some((CacheTier::Memory, value.to_vec()));
+                departing = Some((CacheTier::Memory, value.as_ref().to_vec()));
             }
         }
         self.remove_memory_order_key(key);
@@ -3124,7 +3124,7 @@ impl CacheInner {
         false
     }
 
-    fn demote_memory_victim(&mut self, key: &CacheKey, value: &Arc<[u8]>) -> bool {
+    fn demote_memory_victim(&mut self, key: &CacheKey, value: &MemoryPayload) -> bool {
         if !self.eviction_handler_enabled || !self.demotion_is_worthwhile(key) {
             return false;
         }
@@ -3142,13 +3142,11 @@ impl CacheInner {
                     self.stats.demotions_already_resident.saturating_add(1);
                 return true;
             }
-            // The same allocation the memory tier was holding, handed down
-            // rather than copied: it is leaving one map for another, and both
-            // of them hold the bytes behind a handle.
-            return self.put_pmem_shared(key, Arc::clone(value));
+            // PMEM retains an Arc. Heap residents share their existing allocation.
+            return self.put_pmem_shared(key, Arc::clone(value.shared()));
         }
         if self.ssd_capacity_bytes > 0 {
-            return self.put_ssd_bypass_if_absent(key, value);
+            return self.put_ssd_bypass_if_absent(key, value.as_ref());
         }
         false
     }
@@ -3392,7 +3390,7 @@ impl CacheInner {
             self.record_eviction(
                 CacheTier::Memory,
                 &victim,
-                &old_value,
+                old_value.as_ref(),
                 removal_cause(reason),
             );
             self.stats.memory_evictions = self.stats.memory_evictions.saturating_add(1);
