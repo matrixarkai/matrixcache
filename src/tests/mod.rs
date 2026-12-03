@@ -15736,6 +15736,25 @@ mod tests {
     }
 
     #[test]
+    fn scoped_byte_subslice_retains_main_cache_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(16, dir.path());
+        let key = CacheKey::string(1, "scoped");
+        cache.put(key.clone(), b"value".to_vec()).unwrap();
+        let scoped = cache.acquire_scoped(&key).unwrap().unwrap();
+        let pointer = scoped.as_slice().as_ptr();
+        let bytes = scoped.into_bytes();
+        assert_eq!(bytes.as_ptr(), pointer);
+        let slice = bytes.slice(1..4);
+        drop(bytes);
+        assert_eq!(&slice[..], b"alu");
+        assert_eq!(cache.stats().pinned_entries, 1);
+        drop(slice);
+        assert_eq!(cache.stats().pinned_entries, 0);
+        assert_eq!(cache.stats().unpin_operations, 1);
+    }
+
+    #[test]
     fn manual_pins_are_reference_counted() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(8, dir.path());

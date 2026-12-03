@@ -677,6 +677,12 @@ pub struct CacheScopedHandle {
 }
 
 impl CacheScopedHandle {
+    /// Share or slice the payload while keeping its cache pin alive.
+    /// The final byte view releases the pin without copying the payload.
+    pub fn into_bytes(self) -> bytes::Bytes {
+        bytes::Bytes::from_owner(self)
+    }
+
     pub fn key(&self) -> &CacheKey {
         &self.handle.as_ref().expect("cache scoped handle").key
     }
@@ -727,6 +733,12 @@ impl Drop for CacheScopedHandle {
         if let Some(handle) = self.handle.take() {
             self.cache.release(handle);
         }
+    }
+}
+
+impl AsRef<[u8]> for CacheScopedHandle {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -1012,6 +1024,11 @@ fn coalesce_storage_delete_keys(keys: &[String]) -> Vec<String> {
 }
 
 impl CacheBuffer {
+    /// Share the payload without copying it or dropping its pin or slab slot.
+    pub fn into_bytes(self) -> bytes::Bytes {
+        bytes::Bytes::from_owner(self)
+    }
+
     fn is_on_draining_slab_in(&self, arena: &SlabArena) -> bool {
         matches!(&self.value, CacheBufferValue::Slab(value)
             if value.belongs_to(arena) && value.is_on_draining_slab())
@@ -1187,6 +1204,12 @@ impl Drop for CacheBuffer {
         if let (Some(cache), Some(handle)) = (self.cache.as_ref(), self.handle.take()) {
             cache.release(handle);
         }
+    }
+}
+
+impl AsRef<[u8]> for CacheBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.data()
     }
 }
 
