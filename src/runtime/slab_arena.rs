@@ -23,6 +23,7 @@ struct SlabPoolState {
 
 struct AllocationSlab {
     pool: usize,
+    draining: bool,
     slot_bytes: usize,
     unallocated: bytes::BytesMut,
     next_slot: usize,
@@ -59,6 +60,7 @@ impl AllocationSlab {
             self.unallocated = whole;
         }
         self.pool = pool;
+        self.draining = false;
         self.slot_bytes = slot_bytes;
         self.next_slot = 0;
     }
@@ -194,9 +196,11 @@ impl SlabArena {
         if bytes > donor_bytes {
             return Ok(false);
         }
-        if donor != receiver {
+        if donor != receiver && bytes != 0 {
             state.pools[donor].target_bytes = donor_bytes - bytes;
             state.pools[receiver].target_bytes = receiver_bytes + bytes;
+            state.update_draining_slabs(donor);
+            state.update_draining_slabs(receiver);
         }
         Ok(true)
     }
@@ -238,6 +242,23 @@ impl SlabArena {
 }
 
 impl SlabArenaState {
+    fn update_draining_slabs(&mut self, pool: usize) {
+        let owner = &self.pools[pool];
+        let to_drain = owner.assigned_slabs
+            .saturating_sub(owner.target_bytes / SlabSizeClasses::SLAB_BYTES);
+        let mut candidates = self.slabs.iter().enumerate()
+            .filter(|(_, slab)| slab.pool == pool)
+            .map(|(index, slab)| {
+                let live_bytes = (slab.next_slot - slab.free.len()) * slab.slot_bytes;
+                (live_bytes != 0, !slab.draining, live_bytes, index)
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_unstable();
+        for (rank, (_, _, _, index)) in candidates.into_iter().enumerate() {
+            self.slabs[index].draining = rank < to_drain;
+        }
+    }
+
     fn pool_stats(&self, pool: usize) -> Option<SlabPoolStats> {
         let target = self.pools.get(pool)?;
         let mut stats = SlabPoolStats {
@@ -306,6 +327,7 @@ impl SlabArenaState {
         let slots_per_slab = SlabSizeClasses::SLAB_BYTES / slot_bytes;
         let reusable = self.slabs.iter().position(|slab| {
             slab.pool == pool
+                && !slab.draining
                 && slab.slot_bytes == slot_bytes
                 && (!slab.free.is_empty() || slab.next_slot < slots_per_slab)
         });
@@ -314,7 +336,7 @@ impl SlabArenaState {
         } else if let Some(empty) = self
             .slabs
             .iter()
-            .position(|slab| slab.pool == pool && slab.is_empty())
+            .position(|slab| slab.pool == pool && !slab.draining && slab.is_empty())
         {
             self.slabs[empty].reset(pool, slot_bytes);
             empty
@@ -371,6 +393,7 @@ impl SlabArenaState {
             let slab = self.slabs.len();
             self.slabs.push(AllocationSlab {
                 pool,
+                draining: false,
                 slot_bytes,
                 unallocated,
                 next_slot: 0,
@@ -380,19 +403,12 @@ impl SlabArenaState {
             });
             return Ok(slab);
         }
-        let slab_id = self
-            .slabs
-            .iter()
-            .position(|slab| {
-                let owner = &self.pools[slab.pool];
-                slab.is_empty()
-                    && owner.assigned_slabs > owner.target_bytes / SlabSizeClasses::SLAB_BYTES
-            })
+        let slab = self.slabs.iter().position(|slab| slab.draining && slab.is_empty())
             .ok_or(CacheError::CapacityExceeded)?;
-        let slab = &mut self.slabs[slab_id];
-        self.pools[slab.pool].assigned_slabs -= 1;
-        slab.reset(pool, slot_bytes);
-        Ok(slab_id)
+        let released = &mut self.slabs[slab];
+        self.pools[released.pool].assigned_slabs -= 1;
+        released.reset(pool, slot_bytes);
+        Ok(slab)
     }
 }
 
@@ -518,6 +534,33 @@ fn slab_arena_transfers_physical_capacity_after_retained_handles_drop() {
     assert_eq!(arena.pool_usage(receiver), Some((2 * bytes, 2)));
     assert_eq!(receiver_first.copy_payload(), b"first");
     assert_eq!(receiver_second.copy_payload(), b"next");
+}
+
+#[cfg(test)]
+#[test]
+fn slab_donor_stops_refilling_transferred_capacity() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(bytes);
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let donor = arena.add_pool("donor", bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+    let held = arena.allocate(donor, 72, b"held").unwrap();
+    let slab_pointer = held.as_slice().as_ptr();
+
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    assert!(matches!(arena.allocate(donor, 72, b"new"), Err(CacheError::CapacityExceeded)));
+    assert!(matches!(arena.allocate(receiver, 72, b"new"), Err(CacheError::CapacityExceeded)));
+    assert_eq!(held.as_slice(), b"held");
+
+    assert!(arena.transfer(receiver, donor, bytes).unwrap());
+    let donor_value = arena.allocate(donor, 72, b"resumed").unwrap();
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    drop(donor_value);
+    drop(held);
+    let received = arena.allocate(receiver, 72, b"received").unwrap();
+    assert_eq!(received.as_slice().as_ptr(), slab_pointer);
+    assert_eq!(arena.pool_usage(donor), Some((0, 0)));
+    assert_eq!(arena.pool_usage(receiver), Some((bytes, 1)));
 }
 
 #[cfg(test)]
