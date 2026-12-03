@@ -2414,6 +2414,25 @@ impl CacheInner {
         occurrences: usize,
         epoch: u64,
     ) -> HitOutcome {
+        self.record_tier_hit_shared_at::<false>(key, entry, occurrences, epoch)
+    }
+
+    fn record_known_memory_hit_shared_at(
+        &self,
+        key: &CacheKey,
+        entry: Option<&CacheEntryMeta>,
+        epoch: u64,
+    ) -> HitOutcome {
+        self.record_tier_hit_shared_at::<true>(key, entry, 1, epoch)
+    }
+
+    fn record_tier_hit_shared_at<const KNOWN_MEMORY: bool>(
+        &self,
+        key: &CacheKey,
+        entry: Option<&CacheEntryMeta>,
+        occurrences: usize,
+        epoch: u64,
+    ) -> HitOutcome {
         let Some(entry) = entry else {
             return HitOutcome::NeedsMetadata;
         };
@@ -2464,7 +2483,13 @@ impl CacheInner {
         // strongest evidence an entry is not the one-hit-wonder the insertion
         // point is there to filter out.
         if self.memory_two_queue.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, epoch))
-            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.read_needs_refresh(key, epoch))
+            || self.memory_tiny_lfu.as_ref().is_some_and(|policy| {
+                if KNOWN_MEMORY {
+                    policy.resident_read_needs_refresh(key, epoch)
+                } else {
+                    policy.read_needs_refresh(key, epoch)
+                }
+            })
             || self.memory_replacement_policy == CacheReplacementPolicy::Lru
             || self.pmem_replacement_policy == CacheReplacementPolicy::Lru
             || self.ssd_replacement_policy == CacheReplacementPolicy::Lru
