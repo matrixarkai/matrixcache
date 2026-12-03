@@ -318,11 +318,19 @@ impl TinyLfuFrequency {
     }
 
     fn record(&mut self, key: &CacheKey) {
+        self.record_with_estimate::<false>(key);
+    }
+
+    fn record_with_estimate<const ESTIMATE: bool>(&mut self, key: &CacheKey) -> u32 {
         let (first, step) = frequency_hash_parts(key);
         let mask = self.rows[0].len() - 1;
+        let mut previous = u32::MAX;
         for (row, counters) in self.rows.iter_mut().enumerate() {
             let index = first.wrapping_add(row.wrapping_mul(step)) & mask;
             let count = &mut counters[index];
+            if ESTIMATE {
+                previous = previous.min(*count);
+            }
             *count = count.saturating_add(1);
         }
         self.window += 1;
@@ -332,6 +340,7 @@ impl TinyLfuFrequency {
                 *count >>= 1;
             }
         }
+        previous
     }
 
     fn estimate(&self, key: &CacheKey) -> u32 {

@@ -676,12 +676,17 @@ impl ReplacementTinyLfu {
         {
             return false;
         }
-        if self.main.move_to_back(key) {
-            self.maybe_protect(key);
-        } else if !(self.tiny.move_to_back(key)
+        let in_main = self.main.move_to_back(key);
+        if !(in_main || self.tiny.move_to_back(key)
             || self.protection.as_mut().is_some_and(|segment| segment.order.move_to_back(key)))
         {
             return false;
+        }
+        if in_main && self.protection.is_some() {
+            let previous = self.frequency.record_with_estimate::<true>(key);
+            self.maybe_protect(key, previous);
+        } else {
+            self.frequency.record(key);
         }
         if self.refresh_millis != 0 {
             if let Some(last) = self.last_read_update.get_mut(key) {
@@ -693,16 +698,15 @@ impl ReplacementTinyLfu {
                 self.last_read_update.insert(shared, now);
             }
         }
-        self.frequency.record(key);
         true
     }
 
-    fn maybe_protect(&mut self, key: &CacheKey) {
+    fn maybe_protect(&mut self, key: &CacheKey, previous_frequency: u32) {
         let Some(segment) = &mut self.protection else {
             return;
         };
         // Compare before recording this hit, as CacheLib does.
-        if self.frequency.estimate(key) <= segment.frequency_threshold {
+        if previous_frequency <= segment.frequency_threshold {
             return;
         }
         let shared = self.main.shared_handle(key).expect("probation read");
@@ -807,7 +811,7 @@ fn tiny_lfu_frequency_ages_wide_counters_and_grows_at_double_capacity() {
         sketch.record(&key);
     }
     assert_eq!(sketch.estimate(&key), 3199);
-    sketch.record(&key);
+    assert_eq!(sketch.record_with_estimate::<true>(&key), 3199);
     assert_eq!(sketch.estimate(&key), 1600);
     assert_eq!(sketch.window, 1600);
     sketch.grow_for_residents(199);
