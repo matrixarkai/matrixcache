@@ -3531,6 +3531,7 @@ impl StorageEngineRocksDb {
                     .map_err(|_| CacheError::CorruptBlock("rocksdb key is not utf8".into()))?;
                 let mut view = StringViewBuffer::new(value.len());
                 view.SetKey(key);
+                view.cache_block_expiry = cache_block_expiry(&value)?;
                 callback(key, view);
             }
         }
@@ -3564,6 +3565,7 @@ impl StorageEngineRocksDb {
                     .map_err(|_| CacheError::CorruptBlock("rocksdb key is not utf8".into()))?;
                 let mut view = StringViewBuffer::new(value.len());
                 view.SetKey(key);
+                view.cache_block_expiry = cache_block_expiry(&value)?;
                 if !callback(key, view) {
                     break;
                 }
@@ -4970,6 +4972,7 @@ impl PmemDispatcher {
 pub struct StringViewBuffer {
     key: String,
     size: usize,
+    cache_block_expiry: Option<u64>,
 }
 
 impl StringViewBuffer {
@@ -4977,6 +4980,7 @@ impl StringViewBuffer {
         Self {
             key: String::new(),
             size,
+            cache_block_expiry: None,
         }
     }
 

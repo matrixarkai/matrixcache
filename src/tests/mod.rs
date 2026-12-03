@@ -14474,10 +14474,13 @@ mod tests {
             &rest[..end]
         };
 
-        assert!(
-            body.contains("put_with_request(&key"),
-            "put_with_ttl should write through the borrowing chain directly"
-        );
+        let lock = body.find("self.inner.write()").expect("it must take the write lock");
+        let write = body.find("put_with_request_shared_ttl(")
+            .expect("put_with_ttl should write through the borrowing chain directly");
+        let release = body.find("drop(inner)").expect("it must release the lock");
+        assert!(lock < write && write < release, "the timed write must hold the lock");
+        assert!(body[write..release].contains("Some(ttl_millis)"),
+            "the explicit TTL must reach the storage writer");
         assert!(
             !body.contains("self.put("),
             "put_with_ttl has gone back to delegating to `put`, which means a second lock              acquisition and a key copy"
@@ -14491,7 +14494,6 @@ mod tests {
         let stamp = body
             .find("set_entry_expiry")
             .expect("it must still stamp the expiry");
-        let release = body.find("drop(inner)").expect("it must release the lock");
         assert!(
             stamp < release,
             "the expiry is stamped after the write lock is released"
@@ -29013,7 +29015,7 @@ fn the_shared_block_decode_answers_exactly_what_the_owning_one_does() {
     let mut truncated_payload = raw_block.clone();
     truncated_payload.truncate(truncated_payload.len() - 1);
     let mut bad_version = raw_block.clone();
-    bad_version[8] = CACHE_BLOCK_VERSION.wrapping_add(1);
+    bad_version[8] = CACHE_BLOCK_EXPIRY_VERSION.wrapping_add(1);
     let mut unsupported_codec = raw_block.clone();
     unsupported_codec[9] = 99;
     let mut lying_original_len = raw_block.clone();
@@ -29021,9 +29023,34 @@ fn the_shared_block_decode_answers_exactly_what_the_owning_one_does() {
     let mut lying_payload_len = raw_block.clone();
     lying_payload_len[18..26].copy_from_slice(&7u64.to_le_bytes());
 
+    let deadline = 1_800_000_000_123_u64;
+    let raw_with_expiry = frame_cache_block_with_expiry(
+        incompressible.len(),
+        CACHE_CODEC_RAW,
+        &incompressible,
+        Some(deadline),
+    );
+    let compressed_with_expiry = frame_cache_block_with_expiry(
+        compressible.len(),
+        CACHE_CODEC_ZSTD,
+        &compressed_block[CACHE_HEADER_LEN..],
+        Some(deadline),
+    );
+    let short_expiry_header = raw_with_expiry[..CACHE_EXPIRY_HEADER_LEN - 1].to_vec();
+    assert_eq!(
+        &raw_with_expiry[CACHE_HEADER_LEN..CACHE_EXPIRY_HEADER_LEN],
+        &deadline.to_le_bytes(),
+    );
+    assert_eq!(decode_cache_block(&raw_with_expiry).unwrap(), incompressible);
+    assert_eq!(decode_cache_block(&compressed_with_expiry).unwrap(), compressible);
+    assert!(decode_cache_block(&short_expiry_header).is_err());
+
     let blocks: Vec<(&str, Vec<u8>)> = vec![
         ("a raw block", raw_block.clone()),
         ("a compressed block", compressed_block),
+        ("a raw block with expiry", raw_with_expiry),
+        ("a compressed block with expiry", compressed_with_expiry),
+        ("an expiry header cut short", short_expiry_header),
         ("an empty value", empty_block),
         ("a value shorter than the header", short_value_block),
         ("bytes with no magic at all", b"not a cache block".to_vec()),
