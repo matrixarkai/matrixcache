@@ -107,6 +107,12 @@ struct OwnedSlabSlot {
 }
 
 impl SlabAllocation {
+    pub(crate) fn is_on_draining_slab(&self) -> bool {
+        let state = self.0.state.lock().expect("slab arena lock poisoned");
+        let slab = &state.slabs[self.0.allocation.slab];
+        slab.draining || slab.reclassify_to.is_some()
+    }
+
     pub fn slot_bytes(&self) -> usize {
         self.0.allocation.slot_bytes
     }
