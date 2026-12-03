@@ -3005,6 +3005,14 @@ struct StagedSsdBatchWrite {
 /// An evicted block must read as `CacheError::NotFound`.
 pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError>;
+    /// Lend an exact-key hit to the visitor exactly once, then return its result.
+    /// A miss returns `NotFound` without calling the visitor.
+    fn visit_value(
+        &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        self.get(key).and_then(|value| visit(&value))
+    }
+
     /// Verify that an exact key is readable without returning its payload.
     /// Return `NotFound` only for a definitive miss, and propagate other read errors.
     fn probe(&self, key: &str) -> Result<(), CacheError> {
@@ -3232,7 +3240,21 @@ impl SsdTierStore {
     ) -> Result<T, CacheError> {
         match self {
             Self::Disabled { .. } => Err(CacheError::NotFound),
-            Self::External { .. } => self.get_owned(key).and_then(|bytes| read(&bytes)),
+            Self::External { store, started, .. } => {
+                if !started {
+                    return Err(CacheError::Stopped);
+                }
+                let mut read = Some(read);
+                let mut result = None;
+                store.visit_value(key, &mut |bytes| {
+                    let read = read.take().ok_or_else(|| {
+                        CacheError::InvalidConfig("SSD store visited a value more than once".into())
+                    })?;
+                    result = Some(read(bytes)?);
+                    Ok(())
+                })?;
+                result.ok_or_else(|| CacheError::InvalidConfig("SSD store did not visit its value".into()))
+            }
             Self::Single(storage) => storage.with_read_value(key, fill_cache, read),
             Self::Multi(storage) => storage.with_read_value(key, fill_cache, read),
         }
