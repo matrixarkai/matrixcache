@@ -69,7 +69,12 @@ fn empty_batch_results<T>(len: usize) -> Vec<Option<T>> {
 // callers keep their original Arc-sized result slots.
 trait SharedBatchValue: Clone {
     fn from_hit(value: Arc<[u8]>, tier: CacheReadTier) -> Self;
-    fn bytes(&self) -> &Arc<[u8]>;
+    fn from_memory(value: &MemoryPayload) -> Self {
+        Self::from_hit(Arc::clone(value.shared()), CacheReadTier::Memory)
+    }
+    fn bytes(&self) -> &[u8];
+    fn shared(&self) -> Option<&Arc<[u8]>>;
+    const KEEP_REFILL_VALUES: bool = false;
 }
 
 impl SharedBatchValue for Arc<[u8]> {
@@ -77,8 +82,12 @@ impl SharedBatchValue for Arc<[u8]> {
         value
     }
 
-    fn bytes(&self) -> &Arc<[u8]> {
+    fn bytes(&self) -> &[u8] {
         self
+    }
+
+    fn shared(&self) -> Option<&Arc<[u8]>> {
+        Some(self)
     }
 }
 
@@ -87,8 +96,32 @@ impl SharedBatchValue for SharedCacheReadResult {
         (value, tier)
     }
 
-    fn bytes(&self) -> &Arc<[u8]> {
+    fn bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    fn shared(&self) -> Option<&Arc<[u8]>> {
+        Some(&self.0)
+    }
+}
+
+impl SharedBatchValue for (bytes::Bytes, CacheReadTier) {
+    const KEEP_REFILL_VALUES: bool = true;
+
+    fn from_hit(value: Arc<[u8]>, tier: CacheReadTier) -> Self {
+        (bytes::Bytes::from_owner(value), tier)
+    }
+
+    fn from_memory(value: &MemoryPayload) -> Self {
+        (value.bytes(), CacheReadTier::Memory)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn shared(&self) -> Option<&Arc<[u8]>> {
+        None
     }
 }
 
@@ -5511,6 +5544,17 @@ impl MultiLayerCache {
         Ok(results)
     }
 
+    /// Batched owning byte views in request order, paired with the original serving tier.
+    /// A DRAM slab hit keeps the underlying slot alive through every returned view.
+    pub fn get_bytes_batch_with_tier(
+        &self,
+        keys: &[CacheKey],
+    ) -> Result<Vec<Option<(bytes::Bytes, CacheReadTier)>>, CacheError> {
+        let mut results = empty_batch_results(keys.len());
+        self.get_shared_batch_into_impl(keys, &mut results)?;
+        Ok(results)
+    }
+
     /// Serve a distinct-key SSD-only batch without building the generic
     /// unique-value and decode staging buffers. The output buffer already has
     /// one position per key, so it is the natural place to keep decoded shared
@@ -5637,6 +5681,9 @@ impl MultiLayerCache {
             )
         };
 
+        // Owning byte views do not expose the Arc required by promotion.
+        // Keep those handles only for this refill pass.
+        let mut refill_values = SmallVec::<[Arc<[u8]>; INLINE_BATCH_KEYS]>::new();
         let mut disk_hits = 0u64;
         let mut compressed_hits = 0u64;
         for (position, block) in blocks.into_iter().enumerate() {
@@ -5645,6 +5692,9 @@ impl MultiLayerCache {
             };
             let (value, compressed) = block.decode()?;
             compressed_hits = compressed_hits.saturating_add(u64::from(compressed));
+            if T::KEEP_REFILL_VALUES {
+                refill_values.push(Arc::clone(&value));
+            }
             results[position] = Some(T::from_hit(value, CacheReadTier::Ssd));
             disk_hits = disk_hits.saturating_add(1);
         }
@@ -5660,6 +5710,7 @@ impl MultiLayerCache {
             if !inner.started {
                 return Err(CacheError::Stopped);
             }
+            let mut refill_values = refill_values.into_iter();
             for (position, key) in keys.iter().enumerate() {
                 let Some(value) = results[position].as_ref() else {
                     continue;
@@ -5668,7 +5719,9 @@ impl MultiLayerCache {
                 if !self.refill_ssd_probe_or_defer(
                     &mut inner,
                     key,
-                    Arc::clone(value.bytes()),
+                    value.shared().map(Arc::clone)
+                        .or_else(|| refill_values.next())
+                        .expect("a decoded hit has a refill handle"),
                     probe_epoch,
                 ) {
                     inner.stats.refill_failures = inner.stats.refill_failures.saturating_add(1);
@@ -5769,7 +5822,7 @@ impl MultiLayerCache {
                 }
                 if !inner.ssd_instance_only {
                     if let Some(resident) = inner.memory.get(key) {
-                        let value = Arc::clone(resident.value.shared());
+                        let value = T::from_memory(&resident.value);
                         inner
                             .read_counters
                             .memory_hits
@@ -5783,14 +5836,14 @@ impl MultiLayerCache {
                             needs_exclusive.push((
                                 unique_position,
                                 outcome,
-                                value.len(),
+                                value.bytes().len(),
                                 CacheReadTier::Memory,
                             ));
                         }
                         let micros = elapsed_micros(started);
                         inner.record_get_latency_micros(micros);
                         inner.record_read_through_latency_micros(micros);
-                        unique_values[unique_position] = Some(T::from_hit(value, CacheReadTier::Memory));
+                        unique_values[unique_position] = Some(value);
                         continue;
                     }
                     if let Some(resident) = inner.pmem.get(key) {
@@ -6448,7 +6501,7 @@ impl MultiLayerCache {
                     return Ok(false);
                 }
                 if let Some(resident) = inner.memory.get(key) {
-                    results[position] = Some(T::from_hit(Arc::clone(resident.value.shared()), CacheReadTier::Memory));
+                    results[position] = Some(T::from_memory(&resident.value));
                     memory_hits += 1;
                     resident_hits.push((
                         key,
@@ -12055,6 +12108,14 @@ impl ShardedMultiLayerCache {
         key: &CacheKey,
     ) -> Result<Option<SharedCacheReadResult>, CacheError> {
         self.shard_for_key(key).get_shared_with_tier(key)
+    }
+
+    /// Batched owning byte views from the shards that own the requested keys.
+    pub fn get_bytes_batch_with_tier(
+        &self,
+        keys: &[CacheKey],
+    ) -> Result<Vec<Option<(bytes::Bytes, CacheReadTier)>>, CacheError> {
+        self.get_batch_with_shard_reader(keys, MultiLayerCache::get_bytes_batch_with_tier)
     }
 
     /// Batched shared reads, preserving input order and duplicate positions.
