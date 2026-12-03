@@ -27,6 +27,8 @@ struct AllocationSlab {
     unallocated: bytes::BytesMut,
     next_slot: usize,
     free: Vec<(usize, bytes::BytesMut)>,
+    requested_bytes: usize,
+    payload_bytes: usize,
 }
 
 impl AllocationSlab {
@@ -36,6 +38,7 @@ impl AllocationSlab {
 
     fn reset(&mut self, pool: usize, slot_bytes: usize) {
         debug_assert!(self.is_empty());
+        debug_assert_eq!((self.requested_bytes, self.payload_bytes), (0, 0));
         if !self.free.is_empty() {
             let mut free = std::mem::take(&mut self.free);
             free.sort_unstable_by_key(|(index, _)| *index);
@@ -61,6 +64,25 @@ impl AllocationSlab {
     }
 }
 
+/// Occupancy for one size class, excluding allocator metadata.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SlabClassStats {
+    pub assigned_slabs: usize,
+    pub live_slots: usize,
+    pub live_slot_bytes: usize,
+    pub requested_bytes: usize,
+    pub payload_bytes: usize,
+}
+
+/// Pool target and physical occupancy at one instant.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SlabPoolStats {
+    pub target_bytes: usize,
+    pub assigned_bytes: usize,
+    /// Class occupancy keyed by slot size, in bytes.
+    pub classes: BTreeMap<usize, SlabClassStats>,
+}
+
 /// Reference-counted lifetime for an immutable payload in an allocation slot.
 #[derive(Clone)]
 pub struct SlabAllocation(Arc<SlabSlot>);
@@ -68,7 +90,6 @@ pub struct SlabAllocation(Arc<SlabSlot>);
 struct SlabSlot {
     state: Arc<Mutex<SlabArenaState>>,
     allocation: OwnedSlabSlot,
-    payload_bytes: usize,
 }
 
 struct OwnedSlabSlot {
@@ -76,6 +97,8 @@ struct OwnedSlabSlot {
     slot: usize,
     bytes: bytes::BytesMut,
     slot_bytes: usize,
+    requested_bytes: usize,
+    payload_bytes: usize,
 }
 
 impl SlabAllocation {
@@ -89,7 +112,7 @@ impl SlabAllocation {
 
     /// Borrow the immutable payload while this handle keeps the slot live.
     pub fn as_slice(&self) -> &[u8] {
-        &self.0.allocation.bytes[..self.0.payload_bytes]
+        &self.0.allocation.bytes[..self.0.allocation.payload_bytes]
     }
 
     /// Transfer the allocation to a shareable byte buffer without copying its payload.
@@ -100,12 +123,12 @@ impl SlabAllocation {
 
     /// Copy the payload into caller-owned memory without allocating a buffer.
     pub fn copy_payload_into(&self, output: &mut [u8]) -> Result<usize, CacheError> {
-        let slot = &self.0;
+        let payload = self.as_slice();
         let destination = output
-            .get_mut(..slot.payload_bytes)
+            .get_mut(..payload.len())
             .ok_or(CacheError::CapacityExceeded)?;
-        destination.copy_from_slice(self.as_slice());
-        Ok(slot.payload_bytes)
+        destination.copy_from_slice(payload);
+        Ok(payload.len())
     }
 }
 
@@ -187,6 +210,14 @@ impl SlabArena {
             .map(|pool| (pool.target_bytes, pool.assigned_slabs))
     }
 
+    /// Snapshot slab ownership and class occupancy. Cloned handles count once.
+    pub fn pool_stats(&self, pool: usize) -> Option<SlabPoolStats> {
+        self.state
+            .lock()
+            .expect("slab arena lock poisoned")
+            .pool_stats(pool)
+    }
+
     pub fn allocate(
         &self,
         pool: usize,
@@ -197,17 +228,35 @@ impl SlabArena {
             .state
             .lock()
             .expect("slab arena lock poisoned")
-            .reserve(pool, required_bytes.max(payload.len()))?;
+            .reserve(pool, required_bytes, payload.len())?;
         allocation.bytes[..payload.len()].copy_from_slice(payload);
         Ok(SlabAllocation(Arc::new(SlabSlot {
             state: Arc::clone(&self.state),
             allocation,
-            payload_bytes: payload.len(),
         })))
     }
 }
 
 impl SlabArenaState {
+    fn pool_stats(&self, pool: usize) -> Option<SlabPoolStats> {
+        let target = self.pools.get(pool)?;
+        let mut stats = SlabPoolStats {
+            target_bytes: target.target_bytes,
+            assigned_bytes: target.assigned_slabs * SlabSizeClasses::SLAB_BYTES,
+            ..SlabPoolStats::default()
+        };
+        for slab in self.slabs.iter().filter(|slab| slab.pool == pool) {
+            let class = stats.classes.entry(slab.slot_bytes).or_default();
+            let slots = slab.next_slot - slab.free.len();
+            class.assigned_slabs += 1;
+            class.live_slots += slots;
+            class.live_slot_bytes += slots * slab.slot_bytes;
+            class.requested_bytes += slab.requested_bytes;
+            class.payload_bytes += slab.payload_bytes;
+        }
+        Some(stats)
+    }
+
     fn new(capacity_bytes: usize) -> Self {
         let slab_limit = capacity_bytes / SlabSizeClasses::SLAB_BYTES;
         Self {
@@ -242,11 +291,17 @@ impl SlabArenaState {
         Ok(pool)
     }
 
-    fn reserve(&mut self, pool: usize, required_bytes: usize) -> Result<OwnedSlabSlot, CacheError> {
+    fn reserve(
+        &mut self,
+        pool: usize,
+        required_bytes: usize,
+        payload_bytes: usize,
+    ) -> Result<OwnedSlabSlot, CacheError> {
         let target = self.pools.get(pool).ok_or(CacheError::NotFound)?;
+        let requested_bytes = required_bytes.max(payload_bytes);
         let slot_bytes = target
             .classes
-            .slot_size(required_bytes)
+            .slot_size(requested_bytes)
             .ok_or(CacheError::CapacityExceeded)?;
         let slots_per_slab = SlabSizeClasses::SLAB_BYTES / slot_bytes;
         let reusable = self.slabs.iter().position(|slab| {
@@ -277,17 +332,30 @@ impl SlabArenaState {
             slab.next_slot += 1;
             (slot, slab.unallocated.split_to(slot_bytes))
         });
+        slab.requested_bytes += requested_bytes;
+        slab.payload_bytes += payload_bytes;
         Ok(OwnedSlabSlot {
             slab: slab_id,
             slot,
             bytes,
             slot_bytes,
+            requested_bytes,
+            payload_bytes,
         })
     }
 
     fn release(&mut self, slot: &mut OwnedSlabSlot) {
         let bytes = std::mem::take(&mut slot.bytes);
-        self.slabs[slot.slab].free.push((slot.slot, bytes));
+        let slab = &mut self.slabs[slot.slab];
+        slab.requested_bytes -= slot.requested_bytes;
+        slab.payload_bytes -= slot.payload_bytes;
+        slab.free.push((slot.slot, bytes));
+    }
+
+    fn set_payload_len(&mut self, slot: &mut OwnedSlabSlot, payload_len: usize) {
+        let slab = &mut self.slabs[slot.slab];
+        slab.payload_bytes = slab.payload_bytes - slot.payload_bytes + payload_len;
+        slot.payload_bytes = payload_len;
     }
 
     fn claim_slab(&mut self, pool: usize, slot_bytes: usize) -> Result<usize, CacheError> {
@@ -307,6 +375,8 @@ impl SlabArenaState {
                 unallocated,
                 next_slot: 0,
                 free: Vec::new(),
+                requested_bytes: 0,
+                payload_bytes: 0,
             });
             return Ok(slab);
         }
@@ -349,6 +419,40 @@ fn slab_arena_shared_byte_slice_keeps_its_slot_until_final_release() {
     drop(tail);
     let reassigned = arena.allocate(receiver, bytes, b"available").unwrap();
     assert_eq!(reassigned.as_slice().as_ptr(), pointer);
+}
+
+#[cfg(test)]
+#[test]
+fn slab_pool_stats_track_classes_until_the_final_handle_drops() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(2 * bytes);
+    let donor = arena.add_pool("donor", 2 * bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+    let small = arena.allocate(donor, 104, b"small").unwrap();
+    let large = arena.allocate(donor, 4136, b"large").unwrap();
+    let held = small.clone();
+    let stats = arena.pool_stats(donor).unwrap();
+    assert_eq!(stats.assigned_bytes, 2 * bytes);
+    assert_eq!(
+        stats.classes[&small.slot_bytes()],
+        SlabClassStats {
+            assigned_slabs: 1,
+            live_slots: 1,
+            live_slot_bytes: 120,
+            requested_bytes: 104,
+            payload_bytes: 5,
+        }
+    );
+    assert_eq!(stats.classes[&large.slot_bytes()].requested_bytes, 4136);
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    drop(small);
+    assert_eq!(arena.pool_stats(donor).unwrap().classes[&120].live_slots, 1);
+    drop(held);
+    let replacement = arena.allocate(receiver, bytes, b"replacement").unwrap();
+    assert_eq!(replacement.slot_bytes(), bytes);
+    assert!(!arena.pool_stats(donor).unwrap().classes.contains_key(&120));
+    assert_eq!(arena.pool_stats(receiver).unwrap().assigned_bytes, bytes);
 }
 
 #[cfg(test)]
