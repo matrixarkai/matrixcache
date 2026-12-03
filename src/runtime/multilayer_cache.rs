@@ -1292,23 +1292,29 @@ impl CacheInner {
 
     /// The bytes the memory tier holds for a key.
     fn resident_value(&self, key: &CacheKey) -> Option<&Arc<[u8]>> {
-        self.memory.get(key).map(|resident| &resident.value)
+        self.memory.get(key).map(|resident| resident.value.shared())
     }
 
-    fn resident_value_mut(&mut self, key: &CacheKey) -> Option<&mut Arc<[u8]>> {
+    fn resident_value_mut(&mut self, key: &CacheKey) -> Option<&mut MemoryPayload> {
         self.memory.get_mut(key).map(|resident| &mut resident.value)
     }
 
     /// Every value the memory tier holds.
-    fn resident_values(&self) -> impl Iterator<Item = &Arc<[u8]>> + '_ {
-        self.memory.values().map(|resident| &resident.value)
+    fn resident_values(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.memory.values().flat_map(|resident| {
+            let compatibility_copy = match &resident.value {
+                MemoryPayload::Heap(_) => None,
+                MemoryPayload::Slab(value) => value.shared.get().map(AsRef::as_ref),
+            };
+            std::iter::once(resident.value.as_ref()).chain(compatibility_copy)
+        })
     }
 
     /// Every key and value the memory tier holds.
-    fn resident_entries(&self) -> impl Iterator<Item = (&Arc<CacheKey>, &Arc<[u8]>)> + '_ {
+    fn resident_entries(&self) -> impl Iterator<Item = (&Arc<CacheKey>, &[u8])> + '_ {
         self.memory
             .iter()
-            .map(|(key, resident)| (key, &resident.value))
+            .map(|(key, resident)| (key, resident.value.as_ref()))
     }
 
     fn pmem_value(&self, key: &CacheKey) -> Option<&Arc<[u8]>> {
@@ -1333,16 +1339,29 @@ impl CacheInner {
         self.metadata.clear();
     }
 
+    fn memory_payload(&self, value: Arc<[u8]>) -> MemoryPayload {
+        if let Some((arena, pool)) = &self.memory_slab_pool {
+            if let Ok(allocation) = arena.allocate(*pool, value.len(), &value) {
+                return MemoryPayload::Slab(Box::new(SlabMemoryPayload {
+                    bytes: allocation.into_bytes(),
+                    shared: std::sync::OnceLock::new(),
+                }));
+            }
+        }
+        MemoryPayload::Heap(value)
+    }
+
     /// Put an entry in the memory tier, bringing its metadata with it.
     ///
-    /// Returns the bytes this replaced, if the entry was already resident --
+    /// Returns the length this replaced, if the entry was already resident --
     /// in which case its metadata stays exactly as it was, because an
     /// overwrite is not a new entry and its hit history carries across.
-    fn make_resident(&mut self, key: Arc<CacheKey>, value: Arc<[u8]>) -> Option<Arc<[u8]>> {
+    fn make_resident(&mut self, key: Arc<CacheKey>, value: Arc<[u8]>) -> Option<usize> {
+        let value = self.memory_payload(value);
         self.note_ssd_probe_mutation(&key);
         self.record_key_index.insert(&key);
         if let Some(resident) = self.memory.get_mut(key.as_ref()) {
-            return Some(std::mem::replace(&mut resident.value, value));
+            return Some(std::mem::replace(&mut resident.value, value).as_ref().len());
         }
         let meta = self
             .pmem
@@ -1394,7 +1413,7 @@ impl CacheInner {
                 self.metadata.insert(held, meta);
             }
         }
-        Some(resident.value)
+        Some(resident.value.into_shared())
     }
 
     fn make_pmem_resident(
@@ -1868,9 +1887,73 @@ struct CachePromotionQueue {
 /// bit patterns. A test asserts that, because the whole saving depends on it.
 #[derive(Debug)]
 struct MemoryResident {
-    value: Arc<[u8]>,
+    value: MemoryPayload,
     meta: Option<CacheEntryMeta>,
 }
+
+enum MemoryPayload {
+    Heap(Arc<[u8]>),
+    Slab(Box<SlabMemoryPayload>),
+}
+
+#[derive(Debug)]
+struct SlabMemoryPayload {
+    bytes: bytes::Bytes,
+    shared: std::sync::OnceLock<Arc<[u8]>>,
+}
+
+impl std::fmt::Debug for MemoryPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("MemoryPayload")
+            .field("length", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsRef<[u8]> for MemoryPayload {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Heap(value) => value,
+            Self::Slab(value) => &value.bytes,
+        }
+    }
+}
+
+impl MemoryPayload {
+    fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    fn shared(&self) -> &Arc<[u8]> {
+        match self {
+            Self::Heap(value) => value,
+            Self::Slab(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
+        }
+    }
+
+    fn holds_shared(&self, candidate: &Arc<[u8]>) -> bool {
+        match self {
+            Self::Heap(value) => Arc::ptr_eq(value, candidate),
+            Self::Slab(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
+        }
+    }
+
+    fn into_shared(self) -> Arc<[u8]> {
+        match self {
+            Self::Heap(value) => value,
+            Self::Slab(value) => value.shared.into_inner()
+                .unwrap_or_else(|| Arc::from(value.bytes.as_ref())),
+        }
+    }
+
+    fn bytes(&self) -> bytes::Bytes {
+        match self {
+            Self::Heap(value) => bytes::Bytes::from_owner(Arc::clone(value)),
+            Self::Slab(value) => value.bytes.clone(),
+        }
+    }
+}
+
 
 /// A PMEM-resident value and its single metadata authority.
 ///
@@ -1982,6 +2065,7 @@ struct CacheInner {
     /// [`MemoryResident`] and [`PmemResident`]. The metadata map below is only
     /// for entries held by neither resident tier.
     memory: AHashMap<Arc<CacheKey>, MemoryResident>,
+    memory_slab_pool: Option<(Arc<SlabArena>, usize)>,
     pmem: AHashMap<Arc<CacheKey>, PmemResident>,
     disk_index: AHashMap<Arc<CacheKey>, u64>,
     record_key_index: RecordKeyIndex,
@@ -3811,6 +3895,7 @@ impl MultiLayerCache {
                 ssd_promotion_enabled: true,
                 block_options,
                 memory: AHashMap::new(),
+                memory_slab_pool: None,
                 pmem: AHashMap::new(),
                 disk_index: AHashMap::new(),
                 record_key_index: RecordKeyIndex::default(),
@@ -5199,7 +5284,7 @@ impl MultiLayerCache {
                 None
             } else {
                 if let Some(resident) = inner.memory.get(key) {
-                    let value = Arc::clone(&resident.value);
+                    let value = Arc::clone(resident.value.shared());
                     inner.reconfigure_refresh_window(now_millis);
                     let outcome = inner.record_known_memory_hit_shared_at(
                         key,
@@ -5679,7 +5764,7 @@ impl MultiLayerCache {
                 }
                 if !inner.ssd_instance_only {
                     if let Some(resident) = inner.memory.get(key) {
-                        let value = Arc::clone(&resident.value);
+                        let value = Arc::clone(resident.value.shared());
                         inner
                             .read_counters
                             .memory_hits
@@ -6159,7 +6244,7 @@ impl MultiLayerCache {
                         copy_under_shared_guard = false;
                         memory_hits.reserve(keys.len() - position);
                     }
-                    memory_hits.push((position, Arc::clone(value)));
+                    memory_hits.push((position, Arc::clone(value.shared())));
                 }
                 resident_hits.push((key, resident.meta.as_ref(), value.len()));
             }
@@ -6243,7 +6328,7 @@ impl MultiLayerCache {
                 let (value, metadata, tier) = if let Some(resident) = inner.memory.get(key) {
                     memory_hits = memory_hits.saturating_add(1);
                     (
-                        &resident.value,
+                        resident.value.shared(),
                         resident.meta.as_ref(),
                         CacheReadTier::Memory,
                     )
@@ -6284,7 +6369,7 @@ impl MultiLayerCache {
                         let current = inner
                             .memory
                             .get(key)
-                            .is_some_and(|resident| Arc::ptr_eq(&resident.value, value));
+                            .is_some_and(|resident| resident.value.holds_shared(value));
                         if !current {
                             continue;
                         }
@@ -6358,7 +6443,7 @@ impl MultiLayerCache {
                     return Ok(false);
                 }
                 if let Some(resident) = inner.memory.get(key) {
-                    results[position] = Some(T::from_hit(Arc::clone(&resident.value), CacheReadTier::Memory));
+                    results[position] = Some(T::from_hit(Arc::clone(resident.value.shared()), CacheReadTier::Memory));
                     memory_hits += 1;
                     resident_hits.push((
                         key,
@@ -6456,7 +6541,7 @@ impl MultiLayerCache {
                     epoch,
                 );
                 Some((
-                    Arc::clone(&resident.value),
+                    Arc::clone(resident.value.shared()),
                     CacheReadTier::Memory,
                     Some(outcome),
                 ))
@@ -6903,7 +6988,7 @@ impl MultiLayerCache {
                 let key = deferred[position].0;
                 if inner.entry_expired(key, now_millis)
                     || (!inner.ssd_instance_only
-                        && (inner.resident_value(key).is_some()
+                        && (inner.memory.contains_key(key)
                             || inner.pmem_value(key).is_some()))
                 {
                     position += 1;
@@ -7197,7 +7282,22 @@ impl MultiLayerCache {
     /// Reads only the memory tier, exactly as `get_memory` does: a key resident
     /// further down is a miss here rather than a promotion. An expired entry is
     /// reclaimed on the way, which is the same opportunity `get_memory` takes.
+    /// Slab-backed values lazily create a compatibility copy on the first
+    /// shared read. Use [`Self::get_memory_bytes`] to read directly from the slab.
     pub fn get_memory_shared(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
+        self.get_memory_payload(key, |payload| Arc::clone(payload.shared()))
+    }
+
+    /// Read DRAM using an owning view. Slab slots remain live until the final view drops.
+    pub fn get_memory_bytes(&self, key: &CacheKey) -> Option<bytes::Bytes> {
+        self.get_memory_payload(key, MemoryPayload::bytes)
+    }
+
+    fn get_memory_payload<T: AsRef<[u8]>>(
+        &self,
+        key: &CacheKey,
+        view: impl FnOnce(&MemoryPayload) -> T,
+    ) -> Option<T> {
         self.emit_access_record(CacheAccessRecordKind::Get, key);
         let now_millis = CoarseClock::now_millis();
         let expired;
@@ -7210,7 +7310,7 @@ impl MultiLayerCache {
             if expired {
                 None
             } else if let Some(resident) = inner.memory.get(key) {
-                let value = Arc::clone(&resident.value);
+                let value = view(&resident.value);
                 inner
                     .read_counters
                     .memory_hits
@@ -7252,7 +7352,7 @@ impl MultiLayerCache {
             HitOutcome::NeedsMetadata => {
                 let mut inner = self.inner.write().expect("cache lock poisoned");
                 if inner.memory.contains_key(key) {
-                    inner.record_hit(key, value.len());
+                    inner.record_hit(key, value.as_ref().len());
                 }
             }
         }
@@ -7261,7 +7361,7 @@ impl MultiLayerCache {
 
     /// The memory tier's bytes, copied.
     ///
-    /// [`Self::get_memory_shared`] is the same read without the copy.
+    /// [`Self::get_memory_bytes`] provides an owning view of the resident bytes.
     pub fn get_memory(&self, key: &CacheKey) -> Option<Vec<u8>> {
         self.get_memory_shared(key).map(|value| value.to_vec())
     }
@@ -7299,7 +7399,7 @@ impl MultiLayerCache {
             if expired {
                 None
             } else if let Some((held_key, resident)) = inner.memory.get_key_value(key) {
-                let value = Arc::clone(&resident.value);
+                let value = Arc::clone(resident.value.shared());
                 inner.increment_pin_for_handle_shared(Arc::clone(held_key), value.len());
                 inner.remember_pin_value(key, &value);
                 inner.reconfigure_refresh_window(now_millis);
@@ -8052,7 +8152,7 @@ impl MultiLayerCache {
             }
             for (key, positions) in remaining {
                 if inner.entry_expired(key, now_millis)
-                    || inner.resident_value(key).is_some()
+                    || inner.memory.contains_key(key)
                     || inner.pmem_value(key).is_some()
                 {
                     exclusive_remaining.push((key, positions));
@@ -8511,6 +8611,20 @@ impl MultiLayerCache {
             self.emit_access_record(CacheAccessRecordKind::Put, &key);
         }
         result
+    }
+
+    /// Store future DRAM residents in the supplied slab pool when it has space.
+    /// Values too large for the pool or admitted while it is full use heap storage.
+    pub fn set_memory_slab_pool(
+        &self,
+        arena: Arc<SlabArena>,
+        pool: usize,
+    ) -> Result<(), CacheError> {
+        if arena.pool_usage(pool).is_none() {
+            return Err(CacheError::NotFound);
+        }
+        self.inner.write().expect("cache lock poisoned").memory_slab_pool = Some((arena, pool));
+        Ok(())
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
@@ -13884,6 +13998,8 @@ impl CacheInner {
     /// because an audit of a sibling project reported a figure that had
     /// excluded four whole maps.
     fn footprint(&self) -> CacheFootprint {
+        // memory_slab_pool references a caller-supplied arena that can serve
+        // multiple caches. Pool stats report physical capacity separately.
         let key_size = std::mem::size_of::<CacheKey>();
 
         // A key's record characters sit behind a shared handle, so every
@@ -13984,7 +14100,7 @@ impl CacheInner {
         let mut counted_payloads = std::collections::HashSet::new();
         let mut payload_bytes = 0usize;
         let mut payload_header_bytes = 0usize;
-        for value in self.resident_values().chain(self.pmem_values()) {
+        for value in self.resident_values().chain(self.pmem_values().map(AsRef::as_ref)) {
             if counted_payloads.insert(value.as_ptr()) {
                 payload_bytes = payload_bytes.saturating_add(value.len());
                 // Once per allocation, exactly as the bytes are: an entry in
@@ -14274,7 +14390,7 @@ impl CacheInner {
         {
             let capacity = self.memory_capacity_bytes.saturating_add(self.pmem_capacity_bytes);
             let retained_limit = capacity.saturating_add(capacity.saturating_mul(3) / 10);
-            let already_held = self.resident_value(key).is_some_and(|held| Arc::ptr_eq(held, &value))
+            let already_held = self.memory.get(key).is_some_and(|held| held.value.holds_shared(&value))
                 || self.pmem_value(key).is_some_and(|held| Arc::ptr_eq(held, &value))
                 || self.pins_for(key).entries.get(key).is_some_and(|entry| {
                     entry.values.iter().any(|(held, count)| *count != 0
@@ -14991,7 +15107,7 @@ impl CacheInner {
     ) -> Result<(), CacheError> {
         // The caller holds the write lock: choose once without copying a value
         // for a speculative update. A stale memory handle must not fall back.
-        let tier = if self.resident_value(key).is_some() {
+        let tier = if self.memory.contains_key(key) {
             CacheTier::Memory
         } else {
             CacheTier::Pmem
@@ -15012,15 +15128,16 @@ impl CacheInner {
         let new_value = Arc::<[u8]>::from(new_value);
         match tier {
             CacheTier::Memory => {
+                let new_payload = self.memory_payload(Arc::clone(&new_value));
                 let replaced = {
                     let Some(current) = self.resident_value_mut(key) else {
                         return Err(CacheError::NotFound);
                     };
-                    if !Arc::ptr_eq(current, &old_handle.value) {
+                    if !Arc::ptr_eq(current.shared(), &old_handle.value) {
                         return Err(CacheError::ReplaceMismatch);
                     }
                     let replaced = current.len();
-                    *current = Arc::clone(&new_value);
+                    *current = new_payload;
                     replaced
                 };
                 self.memory_bytes = self

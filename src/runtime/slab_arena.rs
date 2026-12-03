@@ -6,6 +6,12 @@ pub struct SlabArena {
     state: Arc<Mutex<SlabArenaState>>,
 }
 
+impl std::fmt::Debug for SlabArena {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SlabArena").finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct SlabArenaState {
     unreserved: usize,

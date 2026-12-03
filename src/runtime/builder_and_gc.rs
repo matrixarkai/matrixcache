@@ -2855,7 +2855,7 @@ impl CacheInner {
             self.stats.eviction_oversize += 1;
             return false;
         }
-        if self.memory_tiny_lfu.is_some() && self.resident_value(key).is_none() {
+        if self.memory_tiny_lfu.is_some() && !self.memory.contains_key(key) {
             // CacheLib makes room for a new item before linking it into Tiny.
             let limit = self.memory_capacity_bytes - value_len;
             self.evict_memory_to_limit_since(limit, eviction_started);
@@ -2881,8 +2881,8 @@ impl CacheInner {
         // whatever already holds this key -- the metadata map, if the write
         // path reached it first.
         let shared = self.shared_key(key);
-        if let Some(old) = self.make_resident(Arc::clone(&shared), Arc::clone(&value)) {
-            self.memory_bytes = self.memory_bytes.saturating_sub(old.len());
+        if let Some(old_len) = self.make_resident(Arc::clone(&shared), Arc::clone(&value)) {
+            self.memory_bytes = self.memory_bytes.saturating_sub(old_len);
             // An overwrite is an access. The access order alone does not settle
             // it -- the eviction score weighs hotness before recency, so a
             // rewritten key with the lowest hotness is given up whatever
