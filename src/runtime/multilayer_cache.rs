@@ -4476,9 +4476,7 @@ impl MultiLayerCache {
         refresh_interval: Duration,
     ) -> Result<(), CacheError> {
         let mut inner = self.inner.write().expect("cache lock poisoned");
-        let estimated_entries = inner.memory_capacity_bytes / inner.expected_entry_bytes.max(1);
-        let entries = inner.memory.len().max(estimated_entries);
-        let mut policy = ReplacementTinyLfu::new(entries, tiny_percent, newcomer_wins_on_tie)
+        let mut policy = ReplacementTinyLfu::new(0, tiny_percent, newcomer_wins_on_tie)
             .ok_or_else(|| CacheError::InvalidConfig("TinyLFU window must be 1–50 percent".into()))?;
         policy.refresh_millis = refresh_interval.as_nanos().div_ceil(1_000_000)
             .min(u128::from(u64::MAX)) as u64;

@@ -554,7 +554,7 @@ pub struct ReplacementTinyLfu {
     main: CacheKeyOrder,
     tiny_percent: usize,
     newcomer_wins_on_tie: bool,
-    frequency: FrequencySketch,
+    frequency: TinyLfuFrequency,
     refresh_millis: u64,
     last_read_update: AHashMap<Arc<CacheKey>, u64>,
 }
@@ -566,7 +566,7 @@ impl ReplacementTinyLfu {
             main: CacheKeyOrder::new(),
             tiny_percent,
             newcomer_wins_on_tie,
-            frequency: FrequencySketch::with_capacity(entries),
+            frequency: TinyLfuFrequency::new(entries),
             refresh_millis: 0,
             last_read_update: AHashMap::new(),
         })
@@ -598,6 +598,7 @@ impl ReplacementTinyLfu {
                 self.main.push_back_if_absent_shared(main);
             }
         }
+        self.frequency.grow_for_residents(self.tiny.len() + self.main.len());
     }
 
     fn contains(&self, key: &CacheKey) -> bool {
@@ -706,6 +707,28 @@ fn tiny_lfu_tie_setting_changes_window_membership() {
         assert!(queues.tiny.contains(if newcomer_wins { &old } else { &new }));
         assert!(queues.main.contains(if newcomer_wins { &new } else { &old }));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_frequency_ages_wide_counters_and_grows_at_double_capacity() {
+    let key = CacheKey::string(0, "hot");
+    let mut sketch = TinyLfuFrequency::new(0);
+    let width = sketch.counters.len();
+    for _ in 0..3199 {
+        sketch.record(&key);
+    }
+    assert_eq!(sketch.estimate(&key), 3199);
+    sketch.record(&key);
+    assert_eq!(sketch.estimate(&key), 1600);
+    assert_eq!(sketch.window, 1600);
+    sketch.grow_for_residents(199);
+    assert_eq!(sketch.estimate(&key), 1600);
+    sketch.grow_for_residents(200);
+    assert_eq!(sketch.estimate(&key), 0);
+    assert_eq!(sketch.window, 0);
+    assert_eq!(sketch.max_window, 6400);
+    assert_eq!(sketch.counters.len(), 2 * width);
 }
 
 #[cfg(test)]
