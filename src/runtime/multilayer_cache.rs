@@ -4455,18 +4455,33 @@ impl MultiLayerCache {
 
     /// Select a TinyLFU admission window for the DRAM tier.
     ///
-    /// Records each DRAM read and uses the Tiny/Main comparison in place of
-    /// the separate DRAM frequency gate while the policy is selected.
+    /// Uses a zero refresh interval and applies the Tiny/Main comparison in
+    /// place of the separate DRAM frequency gate while selected.
     pub fn set_memory_tiny_lfu_policy(
         &self,
         tiny_percent: usize,
         newcomer_wins_on_tie: bool,
+    ) -> Result<(), CacheError> {
+        self.set_memory_tiny_lfu_policy_with_refresh(
+            tiny_percent, newcomer_wins_on_tie, Duration::ZERO,
+        )
+    }
+
+    /// Select TinyLFU and limit recency and frequency updates for repeat reads.
+    /// The first read of a newly admitted entry always updates the policy.
+    pub fn set_memory_tiny_lfu_policy_with_refresh(
+        &self,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+        refresh_interval: Duration,
     ) -> Result<(), CacheError> {
         let mut inner = self.inner.write().expect("cache lock poisoned");
         let estimated_entries = inner.memory_capacity_bytes / inner.expected_entry_bytes.max(1);
         let entries = inner.memory.len().max(estimated_entries);
         let mut policy = ReplacementTinyLfu::new(entries, tiny_percent, newcomer_wins_on_tie)
             .ok_or_else(|| CacheError::InvalidConfig("TinyLFU window must be 1–50 percent".into()))?;
+        policy.refresh_millis = refresh_interval.as_nanos().div_ceil(1_000_000)
+            .min(u128::from(u64::MAX)) as u64;
         for key in inner.memory_order.iter_access() {
             if let Some(shared) = inner.memory_order.shared_handle(key) {
                 policy.insert_new_shared(shared);
@@ -13228,8 +13243,22 @@ impl ShardedMultiLayerCache {
         tiny_percent: usize,
         newcomer_wins_on_tie: bool,
     ) -> Result<(), CacheError> {
+        self.set_memory_tiny_lfu_policy_with_refresh(
+            tiny_percent, newcomer_wins_on_tie, Duration::ZERO,
+        )
+    }
+
+    /// Select TinyLFU with a refresh interval on every DRAM shard.
+    pub fn set_memory_tiny_lfu_policy_with_refresh(
+        &self,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+        refresh_interval: Duration,
+    ) -> Result<(), CacheError> {
         for shard in self.shards.iter() {
-            shard.set_memory_tiny_lfu_policy(tiny_percent, newcomer_wins_on_tie)?;
+            shard.set_memory_tiny_lfu_policy_with_refresh(
+                tiny_percent, newcomer_wins_on_tie, refresh_interval,
+            )?;
         }
         Ok(())
     }
@@ -16521,12 +16550,30 @@ fn tiny_lfu_dram_matches_the_cachelib_scan_trace() {
 
 #[cfg(test)]
 #[test]
+fn tiny_lfu_dram_refresh_applies_to_public_shared_reads() {
+    let cache = MultiLayerCache::try_with_options(CacheOptions::new(16 << 20, 0, 0)).unwrap();
+    let key = CacheKey::string(0, "refresh");
+    cache.set_memory_tiny_lfu_policy_with_refresh(20, true, Duration::from_secs(60)).unwrap();
+    cache.put(key.clone(), vec![42; 64]).unwrap();
+    for _ in 0..3 {
+        assert!(cache.get_shared(&key).unwrap().is_some());
+    }
+    let inner = cache.inner.read().unwrap();
+    let policy = inner.memory_tiny_lfu.as_ref().unwrap();
+    assert_eq!(policy.frequency.estimate(&key), 2);
+}
+
+#[cfg(test)]
+#[test]
 fn tiny_lfu_sharded_switches_policy_on_every_dram_tier() {
     let cache = ShardedMultiLayerCache::with_options(CacheOptions::new(16 << 20, 0, 0), 4);
     assert!(cache.set_memory_tiny_lfu_policy(51, true).is_err());
     assert!(cache.shards.iter().all(|shard| shard.inner.read().unwrap().memory_tiny_lfu.is_none()));
-    cache.set_memory_tiny_lfu_policy(20, true).unwrap();
-    assert!(cache.shards.iter().all(|shard| shard.inner.read().unwrap().memory_tiny_lfu.is_some()));
+    cache.set_memory_tiny_lfu_policy_with_refresh(20, true, Duration::from_secs(1)).unwrap();
+    assert!(cache.shards.iter().all(|shard| {
+        let inner = shard.inner.read().unwrap();
+        inner.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.refresh_millis == 1000)
+    }));
     cache.set_memory_two_queue_policy(35, 30, Duration::ZERO).unwrap();
     assert!(cache.shards.iter().all(|shard| {
         let inner = shard.inner.read().unwrap();
