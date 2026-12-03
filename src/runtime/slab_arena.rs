@@ -3,7 +3,6 @@
 
 /// Shared physical slabs with separately tracked pool targets and assignments.
 pub struct SlabArena {
-    classes: SlabSizeClasses,
     state: Arc<Mutex<SlabArenaState>>,
 }
 
@@ -16,6 +15,8 @@ struct SlabArenaState {
 }
 
 struct SlabPoolState {
+    name: String,
+    classes: SlabSizeClasses,
     target_bytes: usize,
     assigned_slabs: usize,
 }
@@ -51,10 +52,15 @@ struct SlabSlot {
     slot: usize,
     bytes: Arc<RwLock<Box<[u8]>>>,
     start: usize,
+    slot_bytes: usize,
     payload_bytes: usize,
 }
 
 impl SlabAllocation {
+    pub fn slot_bytes(&self) -> usize {
+        self.0.slot_bytes
+    }
+
     pub fn copy_payload(&self) -> Vec<u8> {
         let slot = &self.0;
         let bytes = slot.bytes.read().expect("slab payload lock poisoned");
@@ -70,10 +76,9 @@ impl Drop for SlabSlot {
 }
 
 impl SlabArena {
-    pub fn new(capacity_bytes: usize, classes: SlabSizeClasses) -> Self {
+    pub fn new(capacity_bytes: usize) -> Self {
         let slab_limit = capacity_bytes / SlabSizeClasses::SLAB_BYTES;
         Self {
-            classes,
             state: Arc::new(Mutex::new(SlabArenaState {
                 unreserved: slab_limit * SlabSizeClasses::SLAB_BYTES,
                 slab_limit,
@@ -82,18 +87,39 @@ impl SlabArena {
         }
     }
 
-    pub fn add_pool(&self, target_bytes: usize) -> Result<usize, CacheError> {
+    pub fn add_pool(
+        &self,
+        name: &str,
+        target_bytes: usize,
+        classes: SlabSizeClasses,
+    ) -> Result<usize, CacheError> {
         let mut state = self.state.lock().expect("slab arena lock poisoned");
+        if name.is_empty() || state.pools.iter().any(|pool| pool.name == name) {
+            return Err(CacheError::InvalidConfig(
+                "slab pool name must be nonempty and unique".into(),
+            ));
+        }
         state.unreserved = state
             .unreserved
             .checked_sub(target_bytes)
             .ok_or(CacheError::CapacityExceeded)?;
         let pool = state.pools.len();
         state.pools.push(SlabPoolState {
+            name: name.to_owned(),
+            classes,
             target_bytes,
             assigned_slabs: 0,
         });
         Ok(pool)
+    }
+
+    pub fn pool_id(&self, name: &str) -> Option<usize> {
+        self.state
+            .lock()
+            .expect("slab arena lock poisoned")
+            .pools
+            .iter()
+            .position(|pool| pool.name == name)
     }
 
     /// Change both targets under one lock. Assignment can change later under pressure.
@@ -139,12 +165,12 @@ impl SlabArena {
         required_bytes: usize,
         payload: &[u8],
     ) -> Result<SlabAllocation, CacheError> {
-        let slot_bytes = self
+        let mut state = self.state.lock().expect("slab arena lock poisoned");
+        let target = state.pools.get(pool).ok_or(CacheError::NotFound)?;
+        let slot_bytes = target
             .classes
             .slot_size(required_bytes.max(payload.len()))
             .ok_or(CacheError::CapacityExceeded)?;
-        let mut state = self.state.lock().expect("slab arena lock poisoned");
-        let target = state.pools.get(pool).ok_or(CacheError::NotFound)?;
         let slots_per_slab = SlabSizeClasses::SLAB_BYTES / slot_bytes;
         let reusable = state.slabs.iter().position(|slab| {
             slab.pool == pool
@@ -180,6 +206,7 @@ impl SlabArena {
             slot,
             bytes: Arc::clone(&slab.bytes),
             start: slot * slot_bytes,
+            slot_bytes,
             payload_bytes: payload.len(),
         };
         drop(state);
@@ -232,9 +259,9 @@ impl SlabArenaState {
 fn slab_arena_transfers_physical_capacity_after_retained_handles_drop() {
     let bytes = SlabSizeClasses::SLAB_BYTES;
     let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
-    let arena = SlabArena::new(2 * bytes, classes);
-    let donor = arena.add_pool(bytes).unwrap();
-    let receiver = arena.add_pool(bytes).unwrap();
+    let arena = SlabArena::new(2 * bytes);
+    let donor = arena.add_pool("donor", bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", bytes, classes).unwrap();
     let source = arena.allocate(donor, bytes, b"donor").unwrap();
     let held = source.clone();
     let receiver_first = arena.allocate(receiver, bytes, b"first").unwrap();
@@ -267,11 +294,14 @@ fn slab_arena_transfers_physical_capacity_after_retained_handles_drop() {
 #[test]
 fn slab_arena_reuses_an_empty_slab_for_a_different_size_class() {
     let bytes = SlabSizeClasses::SLAB_BYTES;
-    let arena = SlabArena::new(
-        bytes,
-        SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap(),
-    );
-    let pool = arena.add_pool(bytes).unwrap();
+    let arena = SlabArena::new(bytes);
+    let pool = arena
+        .add_pool(
+            "pool",
+            bytes,
+            SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap(),
+        )
+        .unwrap();
     let small = arena.allocate(pool, 128, b"small").unwrap();
     assert!(matches!(
         arena.allocate(pool, 4096, b"large"),
@@ -281,4 +311,26 @@ fn slab_arena_reuses_an_empty_slab_for_a_different_size_class() {
     let large = arena.allocate(pool, 4096, b"large").unwrap();
     assert_eq!(large.copy_payload(), b"large");
     assert_eq!(arena.pool_usage(pool), Some((bytes, 1)));
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_keeps_size_classes_and_names_per_pool() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(2 * bytes);
+    let small = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let large = SlabSizeClasses::generate(256, bytes, 1.25, false).unwrap();
+    let first = arena.add_pool("small", bytes, small.clone()).unwrap();
+    assert!(arena.add_pool("small", bytes, small).is_err());
+    let second = arena.add_pool("large", bytes, large).unwrap();
+    assert_eq!(arena.pool_id("small"), Some(first));
+    assert_eq!(arena.pool_id("large"), Some(second));
+    assert_eq!(
+        arena.allocate(first, 104, b"item").unwrap().slot_bytes(),
+        120
+    );
+    assert_eq!(
+        arena.allocate(second, 104, b"item").unwrap().slot_bytes(),
+        256
+    );
 }
