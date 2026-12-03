@@ -1952,6 +1952,25 @@ fn slab_cache_buffer_uses_slot_capacity_in_a_segmented_policy() {
 
 #[cfg(test)]
 #[test]
+fn slab_cache_buffer_byte_subslice_retains_its_slot_without_copying() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let pool = arena.add_pool("pool", bytes, classes).unwrap();
+    let allocation = arena.allocate(pool, bytes, b"retained").unwrap();
+    let pointer = allocation.as_slice().as_ptr();
+    let value = CacheBuffer::from_slab("key", allocation).into_bytes();
+    assert_eq!(value.as_ptr(), pointer);
+    let slice = value.slice(1..4);
+    drop(value);
+    assert_eq!(&slice[..], b"eta");
+    assert!(arena.allocate(pool, bytes, b"blocked").is_err());
+    drop(slice);
+    assert_eq!(arena.allocate(pool, bytes, b"released").unwrap().as_slice().as_ptr(), pointer);
+}
+
+#[cfg(test)]
+#[test]
 fn fifo_releases_draining_slab_entries_but_preserves_detached_handles() {
     let bytes = SlabSizeClasses::SLAB_BYTES;
     let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
