@@ -66,6 +66,17 @@ impl SlabAllocation {
         let bytes = slot.bytes.read().expect("slab payload lock poisoned");
         bytes[slot.start..slot.start + slot.payload_bytes].to_vec()
     }
+
+    /// Copy the payload into caller-owned memory without allocating a buffer.
+    pub fn copy_payload_into(&self, output: &mut [u8]) -> Result<usize, CacheError> {
+        let slot = &self.0;
+        let destination = output
+            .get_mut(..slot.payload_bytes)
+            .ok_or(CacheError::CapacityExceeded)?;
+        let bytes = slot.bytes.read().expect("slab payload lock poisoned");
+        destination.copy_from_slice(&bytes[slot.start..slot.start + slot.payload_bytes]);
+        Ok(slot.payload_bytes)
+    }
 }
 
 impl Drop for SlabSlot {
@@ -282,6 +293,13 @@ fn slab_arena_transfers_physical_capacity_after_retained_handles_drop() {
         Err(CacheError::CapacityExceeded)
     ));
     assert_eq!(held.copy_payload(), b"donor");
+    let mut output = [0; 6];
+    assert!(matches!(
+        held.copy_payload_into(&mut output[..4]),
+        Err(CacheError::CapacityExceeded)
+    ));
+    assert_eq!(held.copy_payload_into(&mut output).unwrap(), 5);
+    assert_eq!(&output, b"donor\0");
     drop(held);
     let receiver_second = arena.allocate(receiver, bytes, b"next").unwrap();
     assert_eq!(arena.pool_usage(donor), Some((0, 0)));
