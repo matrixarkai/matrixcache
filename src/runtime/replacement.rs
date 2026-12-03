@@ -551,7 +551,9 @@ impl ReplacementTwoQueue {
 #[derive(Debug)]
 pub struct ReplacementTinyLfu {
     tiny: CacheKeyOrder,
+    // Main in TinyLFU, probation in W-TinyLFU.
     main: CacheKeyOrder,
+    protection: Option<Box<TinyLfuProtection>>,
     tiny_percent: usize,
     newcomer_wins_on_tie: bool,
     frequency: TinyLfuFrequency,
@@ -559,11 +561,19 @@ pub struct ReplacementTinyLfu {
     last_read_update: AHashMap<Arc<CacheKey>, u64>,
 }
 
+#[derive(Debug)]
+struct TinyLfuProtection {
+    order: CacheKeyOrder,
+    percent: usize,
+    frequency_threshold: u32,
+}
+
 impl ReplacementTinyLfu {
     pub fn new(entries: usize, tiny_percent: usize, newcomer_wins_on_tie: bool) -> Option<Self> {
         (1..=50).contains(&tiny_percent).then(|| Self {
             tiny: CacheKeyOrder::new(),
             main: CacheKeyOrder::new(),
+            protection: None,
             tiny_percent,
             newcomer_wins_on_tie,
             frequency: TinyLfuFrequency::new(entries),
@@ -572,8 +582,28 @@ impl ReplacementTinyLfu {
         })
     }
 
+    /// Enable W-TinyLFU's protected segment within the main cache.
+    pub fn new_windowed(
+        entries: usize,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+        protection_percent: usize,
+        frequency_threshold: u32,
+    ) -> Option<Self> {
+        if protection_percent > 100 {
+            return None;
+        }
+        let mut policy = Self::new(entries, tiny_percent, newcomer_wins_on_tie)?;
+        policy.protection = Some(Box::new(TinyLfuProtection {
+            order: CacheKeyOrder::new(),
+            percent: protection_percent,
+            frequency_threshold,
+        }));
+        Some(policy)
+    }
+
     pub fn insert(&mut self, key: CacheKey) -> bool {
-        if self.tiny.contains(&key) || self.main.contains(&key) {
+        if self.contains(&key) {
             return false;
         }
         self.insert_new_shared(Arc::new(key));
@@ -583,7 +613,9 @@ impl ReplacementTinyLfu {
     fn insert_new_shared(&mut self, key: Arc<CacheKey>) {
         self.frequency.record(&key);
         self.tiny.push_back_if_absent_shared(key);
-        let limit = (self.tiny.len() + self.main.len()) * self.tiny_percent / 100;
+        let residents = self.tiny.len() + self.main.len()
+            + self.protection.as_ref().map_or(0, |segment| segment.order.len());
+        let limit = residents * self.tiny_percent / 100;
         if self.tiny.len() > limit {
             let tail = self.tiny.pop_front_shared().expect("Tiny queue above limit");
             self.main.push_back_if_absent_shared(tail);
@@ -598,21 +630,28 @@ impl ReplacementTinyLfu {
                 self.main.push_back_if_absent_shared(main);
             }
         }
-        self.frequency.grow_for_residents(self.tiny.len() + self.main.len());
+        self.frequency.grow_for_residents(residents);
     }
 
     fn contains(&self, key: &CacheKey) -> bool {
         self.tiny.contains(key) || self.main.contains(key)
+            || self.protection.as_ref().is_some_and(|segment| segment.order.contains(key))
     }
 
     fn clear(&mut self) {
         self.tiny.clear();
         self.main.clear();
+        if let Some(segment) = &mut self.protection {
+            segment.order.clear();
+        }
         self.last_read_update.clear();
     }
 
     fn structure_bytes(&self) -> usize {
         self.tiny.footprint_bytes().1 + self.main.footprint_bytes().1
+            + self.protection.as_ref().map_or(0, |segment| {
+                std::mem::size_of::<TinyLfuProtection>() + segment.order.footprint_bytes().1
+            })
             + self.frequency.footprint_bytes()
             + map_table_bytes(&self.last_read_update)
     }
@@ -637,13 +676,20 @@ impl ReplacementTinyLfu {
         {
             return false;
         }
-        if !(self.tiny.move_to_back(key) || self.main.move_to_back(key)) {
+        if self.main.move_to_back(key) {
+            self.maybe_protect(key);
+        } else if !(self.tiny.move_to_back(key)
+            || self.protection.as_mut().is_some_and(|segment| segment.order.move_to_back(key)))
+        {
             return false;
         }
         if self.refresh_millis != 0 {
             if let Some(last) = self.last_read_update.get_mut(key) {
                 *last = now;
-            } else if let Some(shared) = self.tiny.shared_handle(key).or_else(|| self.main.shared_handle(key)) {
+            } else if let Some(shared) = self.tiny.shared_handle(key)
+                .or_else(|| self.main.shared_handle(key))
+                .or_else(|| self.protection.as_ref()?.order.shared_handle(key))
+            {
                 self.last_read_update.insert(shared, now);
             }
         }
@@ -651,20 +697,40 @@ impl ReplacementTinyLfu {
         true
     }
 
+    fn maybe_protect(&mut self, key: &CacheKey) {
+        let Some(segment) = &mut self.protection else {
+            return;
+        };
+        // Compare before recording this hit, as CacheLib does.
+        if self.frequency.estimate(key) <= segment.frequency_threshold {
+            return;
+        }
+        let shared = self.main.shared_handle(key).expect("probation read");
+        self.main.remove(key);
+        segment.order.push_back_if_absent_shared(shared);
+        let limit = (segment.order.len() + self.main.len()) * segment.percent / 100;
+        if segment.order.len() > limit {
+            let tail = segment.order.pop_front_shared().expect("protected queue above limit");
+            self.main.push_front_absent_shared(tail);
+        }
+    }
+
     pub fn remove(&mut self, key: &CacheKey) -> bool {
         self.last_read_update.remove(key);
         self.tiny.remove(key) || self.main.remove(key)
+            || self.protection.as_mut().is_some_and(|segment| segment.order.remove(key))
     }
 
     pub fn eviction_order(&self) -> impl Iterator<Item = &CacheKey> {
         let mut tiny = self.tiny.iter().peekable();
         let mut main = self.main.iter().peekable();
+        let mut protected = self.protection.iter().flat_map(|segment| segment.order.iter());
         std::iter::from_fn(move || match (tiny.peek(), main.peek()) {
             (Some(candidate), Some(resident)) if self.admit_to_main(candidate, resident) => {
                 main.next()
             }
             (Some(_), _) => tiny.next(),
-            (None, _) => main.next(),
+            (None, _) => main.next().or_else(|| protected.next()),
         })
     }
 
@@ -693,6 +759,28 @@ fn tiny_lfu_keeps_new_entries_and_prefers_colder_eviction_candidates() {
     assert!(queues.remove(&cold));
     assert!(!queues.record_access(&cold));
     assert_eq!(queues.eviction_order().next(), Some(&hot));
+}
+
+#[cfg(test)]
+#[test]
+fn w_tiny_lfu_demotes_protected_overflow_to_the_probation_tail() {
+    let keys: Vec<_> = ["a", "b", "c", "d"].iter()
+        .map(|key| CacheKey::string(0, key)).collect();
+    let mut queues = ReplacementTinyLfu::new_windowed(0, 1, true, 50, 3).unwrap();
+    for key in &keys {
+        assert!(queues.insert(key.clone()));
+    }
+    for key in &keys[..3] {
+        for _ in 0..3 {
+            assert!(queues.record_access(key));
+        }
+        assert!(!queues.protection.as_ref().unwrap().order.contains(key));
+        assert!(queues.record_access(key));
+        assert!(queues.protection.as_ref().unwrap().order.contains(key));
+    }
+    assert!(queues.eviction_order().eq([0, 3, 1, 2].map(|index| &keys[index])));
+    assert!(queues.remove(&keys[1]));
+    assert!(!queues.contains(&keys[1]));
 }
 
 #[cfg(test)]

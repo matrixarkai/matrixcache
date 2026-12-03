@@ -4475,9 +4475,36 @@ impl MultiLayerCache {
         newcomer_wins_on_tie: bool,
         refresh_interval: Duration,
     ) -> Result<(), CacheError> {
-        let mut inner = self.inner.write().expect("cache lock poisoned");
-        let mut policy = ReplacementTinyLfu::new(0, tiny_percent, newcomer_wins_on_tie)
+        let policy = ReplacementTinyLfu::new(0, tiny_percent, newcomer_wins_on_tie)
             .ok_or_else(|| CacheError::InvalidConfig("TinyLFU window must be 1–50 percent".into()))?;
+        self.install_memory_tiny_lfu_policy(policy, refresh_interval);
+        Ok(())
+    }
+
+    /// Select W-TinyLFU's Tiny, Probation and Protected queues in DRAM.
+    pub fn set_memory_w_tiny_lfu_policy(
+        &self,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+        protection_percent: usize,
+        protection_frequency: u32,
+        refresh_interval: Duration,
+    ) -> Result<(), CacheError> {
+        let policy = ReplacementTinyLfu::new_windowed(
+            0, tiny_percent, newcomer_wins_on_tie, protection_percent, protection_frequency,
+        ).ok_or_else(|| CacheError::InvalidConfig(
+            "W-TinyLFU requires a 1–50 percent window and at most 100 percent protection".into(),
+        ))?;
+        self.install_memory_tiny_lfu_policy(policy, refresh_interval);
+        Ok(())
+    }
+
+    fn install_memory_tiny_lfu_policy(
+        &self,
+        mut policy: ReplacementTinyLfu,
+        refresh_interval: Duration,
+    ) {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
         policy.refresh_millis = refresh_interval.as_nanos().div_ceil(1_000_000)
             .min(u128::from(u64::MAX)) as u64;
         for key in inner.memory_order.iter_access() {
@@ -4487,7 +4514,6 @@ impl MultiLayerCache {
         }
         inner.memory_two_queue = None;
         inner.memory_tiny_lfu = Some(policy);
-        Ok(())
     }
 
     pub fn try_set_replacement_policy_for_tier(
@@ -13259,6 +13285,24 @@ impl ShardedMultiLayerCache {
         Ok(())
     }
 
+    /// Select W-TinyLFU on every DRAM shard.
+    pub fn set_memory_w_tiny_lfu_policy(
+        &self,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+        protection_percent: usize,
+        protection_frequency: u32,
+        refresh_interval: Duration,
+    ) -> Result<(), CacheError> {
+        for shard in self.shards.iter() {
+            shard.set_memory_w_tiny_lfu_policy(
+                tiny_percent, newcomer_wins_on_tie, protection_percent,
+                protection_frequency, refresh_interval,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Turns the admission filter on or off, on every shard.
     ///
     /// Each shard keeps its own frequency sketch, because each decides its own
@@ -16507,7 +16551,7 @@ mod refresh_ttl_tests {
 #[cfg(test)]
 #[test]
 fn tiny_lfu_dram_matches_the_cachelib_scan_trace() {
-    for newcomer_wins in [false, true] {
+    for (windowed, newcomer_wins) in [(false, false), (false, true), (true, false), (true, true)] {
         let cache = MultiLayerCache::try_with_options(CacheOptions {
             dram_capacity: 128 * 64,
             pmem_capacity: 0,
@@ -16517,7 +16561,11 @@ fn tiny_lfu_dram_matches_the_cachelib_scan_trace() {
         .unwrap();
         cache.set_expected_entry_bytes(64);
         cache.set_admission_filter_enabled(true);
-        cache.set_memory_tiny_lfu_policy(20, newcomer_wins).unwrap();
+        if windowed {
+            cache.set_memory_w_tiny_lfu_policy(20, newcomer_wins, 80, 3, Duration::ZERO).unwrap();
+        } else {
+            cache.set_memory_tiny_lfu_policy(20, newcomer_wins).unwrap();
+        }
         let hot: Vec<_> = (0..128)
             .map(|index| CacheKey::string(0, &format!("hot-{index}")))
             .collect();
@@ -16542,6 +16590,29 @@ fn tiny_lfu_dram_matches_the_cachelib_scan_trace() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w_tiny_lfu_dram_matches_cachelib_protection_overflow() {
+    let cache = MultiLayerCache::try_with_options(CacheOptions::new(4 * 64, 0, 0)).unwrap();
+    cache.set_memory_w_tiny_lfu_policy(1, true, 50, 3, Duration::ZERO).unwrap();
+    let keys: Vec<_> = ["a", "b", "c", "d", "e", "f"].iter()
+        .map(|key| CacheKey::string(0, key)).collect();
+    for key in &keys[..4] {
+        cache.put(key.clone(), vec![42; 64]).unwrap();
+    }
+    for key in &keys[..3] {
+        for _ in 0..4 {
+            assert!(cache.get(key).unwrap().is_some());
+        }
+    }
+    cache.put(keys[4].clone(), vec![42; 64]).unwrap();
+    assert!(!cache.peek(&keys[0]));
+    assert!(keys[1..=4].iter().all(|key| cache.peek(key)));
+    cache.put(keys[5].clone(), vec![42; 64]).unwrap();
+    assert!(!cache.peek(&keys[3]));
+    assert!([1, 2, 4, 5].iter().all(|&i| cache.peek(&keys[i])));
 }
 
 #[cfg(test)]
@@ -16574,6 +16645,11 @@ fn tiny_lfu_sharded_switches_policy_on_every_dram_tier() {
     assert!(cache.shards.iter().all(|shard| {
         let inner = shard.inner.read().unwrap();
         inner.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.refresh_millis == 1000)
+    }));
+    cache.set_memory_w_tiny_lfu_policy(20, true, 80, 3, Duration::ZERO).unwrap();
+    assert!(cache.shards.iter().all(|shard| {
+        let inner = shard.inner.read().unwrap();
+        inner.memory_tiny_lfu.as_ref().is_some_and(|policy| policy.protection.is_some())
     }));
     cache.set_memory_two_queue_policy(35, 30, Duration::ZERO).unwrap();
     assert!(cache.shards.iter().all(|shard| {
