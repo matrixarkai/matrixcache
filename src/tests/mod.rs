@@ -27304,6 +27304,32 @@ fn a_shared_read_from_ssd_refills_memory_and_records_one_access() {
 }
 
 #[test]
+fn shared_batch_with_tier_preserves_mixed_hits_and_duplicate_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MultiLayerCache::new(1 << 20, dir.path());
+    cache.start().unwrap();
+    let disk = CacheKey::string(1, "tiered-batch-disk");
+    let memory = CacheKey::string(1, "tiered-batch-memory");
+    let missing = CacheKey::string(1, "tiered-batch-missing");
+    cache.put_bypass_storage_for_tier(CacheTier::Ssd, disk.clone(), b"disk".to_vec()).unwrap();
+    cache.put(memory.clone(), b"memory".to_vec()).unwrap();
+    let before = cache.stats();
+    let values = cache.get_shared_batch_with_tier(&[
+        disk.clone(), missing, memory, disk.clone(),
+    ]).unwrap();
+    let (disk_value, disk_tier) = values[0].as_ref().unwrap();
+    let (memory_value, memory_tier) = values[2].as_ref().unwrap();
+    let (repeated_value, repeated_tier) = values[3].as_ref().unwrap();
+    assert_eq!((&**disk_value, *disk_tier), (&b"disk"[..], CacheReadTier::Ssd));
+    assert!(values[1].is_none());
+    assert_eq!((&**memory_value, *memory_tier), (&b"memory"[..], CacheReadTier::Memory));
+    assert_eq!(*repeated_tier, CacheReadTier::Ssd);
+    assert!(Arc::ptr_eq(disk_value, repeated_value));
+    assert_eq!(cache.stats().disk_hits - before.disk_hits, 1);
+    assert_eq!(cache.peek_tier(&disk), Some(CacheReadTier::Memory));
+}
+
+#[test]
 fn shared_batch_coalesces_duplicate_ssd_reads() {
     let dir = tempfile::tempdir().unwrap();
     let cache = MultiLayerCache::new(1 << 20, dir.path());
