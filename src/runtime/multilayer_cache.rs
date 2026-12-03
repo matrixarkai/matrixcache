@@ -5094,10 +5094,9 @@ impl MultiLayerCache {
                 if let Some(resident) = inner.memory.get(key) {
                     let value = Arc::clone(&resident.value);
                     inner.reconfigure_refresh_window(now_millis);
-                    let outcome = inner.record_known_hit_shared_occurrences_at(
+                    let outcome = inner.record_known_memory_hit_shared_at(
                         key,
                         resident.meta.as_ref(),
-                        1,
                         now_millis,
                     );
                     Some((value, CacheReadTier::Memory, Some(outcome)))
@@ -5559,10 +5558,9 @@ impl MultiLayerCache {
                             .read_counters
                             .memory_hits
                             .add(1);
-                        let outcome = inner.record_known_hit_shared_occurrences_at(
+                        let outcome = inner.record_known_memory_hit_shared_at(
                             key,
                             resident.meta.as_ref(),
-                            1,
                             hit_epoch,
                         );
                         if !matches!(outcome, HitOutcome::Accounted) {
@@ -16553,14 +16551,19 @@ fn tiny_lfu_dram_matches_the_cachelib_scan_trace() {
 fn tiny_lfu_dram_refresh_applies_to_public_shared_reads() {
     let cache = MultiLayerCache::try_with_options(CacheOptions::new(16 << 20, 0, 0)).unwrap();
     let key = CacheKey::string(0, "refresh");
+    let batch_key = CacheKey::string(0, "batch-refresh");
     cache.set_memory_tiny_lfu_policy_with_refresh(20, true, Duration::from_secs(60)).unwrap();
     cache.put(key.clone(), vec![42; 64]).unwrap();
+    cache.put(batch_key.clone(), vec![42; 64]).unwrap();
     for _ in 0..3 {
         assert!(cache.get_shared(&key).unwrap().is_some());
+        let batch = cache.get_shared_batch(std::slice::from_ref(&batch_key)).unwrap();
+        assert!(batch[0].is_some());
     }
     let inner = cache.inner.read().unwrap();
     let policy = inner.memory_tiny_lfu.as_ref().unwrap();
     assert_eq!(policy.frequency.estimate(&key), 2);
+    assert_eq!(policy.frequency.estimate(&batch_key), 2);
 }
 
 #[cfg(test)]

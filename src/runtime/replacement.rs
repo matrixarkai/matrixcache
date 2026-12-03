@@ -621,6 +621,11 @@ impl ReplacementTinyLfu {
             .map_or_else(|| self.contains(key), |last| now.saturating_sub(*last) >= self.refresh_millis)
     }
 
+    fn resident_read_needs_refresh(&self, key: &CacheKey, now: u64) -> bool {
+        self.refresh_millis == 0 || self.last_read_update.get(key)
+            .is_none_or(|last| now.saturating_sub(*last) >= self.refresh_millis)
+    }
+
     pub fn record_access(&mut self, key: &CacheKey) -> bool {
         self.record_access_at(key, CoarseClock::now_millis())
     }
