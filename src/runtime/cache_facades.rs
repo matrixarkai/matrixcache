@@ -3620,12 +3620,16 @@ impl CacheKeyOrder {
         let Some(&node) = self.index.get(key) else {
             return false;
         };
+        self.move_known_to_back(node);
+        true
+    }
+
+    fn move_known_to_back(&mut self, node: u32) {
         if node == self.tail {
-            return true;
+            return;
         }
         self.unlink(node);
         self.link_back(node);
-        true
     }
 
     /// Record an access: move `key` to the back of the access order, leaving
@@ -3663,6 +3667,15 @@ impl CacheKeyOrder {
         self.unlink_access(node);
         self.release(node);
         true
+    }
+
+    /// Take ownership of the indexed key while removing the queue entry.
+    fn remove_shared(&mut self, key: &CacheKey) -> Option<Arc<CacheKey>> {
+        let (shared, node) = self.index.remove_entry(key)?;
+        self.unlink(node);
+        self.unlink_access(node);
+        self.release(node);
+        Some(shared)
     }
 
     /// Remove and return the least recently used key.
