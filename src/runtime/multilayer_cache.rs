@@ -2973,7 +2973,20 @@ struct StagedSsdBatchWrite {
 /// An evicted block must read as `CacheError::NotFound`.
 pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError>;
+    /// Returns one result per key in input order.
+    fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        keys.iter().map(|key| match self.get(key) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(CacheError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }).collect()
+    }
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError>;
+    /// Store a batch in input order for repeated keys. A failed batch may
+    /// already have stored some entries.
+    fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
+        entries.into_iter().try_for_each(|(key, value)| self.put(&key, value))
+    }
     fn delete(&self, key: &str) -> Result<(), CacheError>;
     fn reset(&self) -> Result<(), CacheError>;
     fn flush(&self) -> Result<(), CacheError>;
@@ -3210,7 +3223,7 @@ impl SsdTierStore {
     fn get_batch(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         match self {
             Self::Disabled { .. } => Ok(vec![None; keys.len()]),
-            Self::External { .. } => self.read_external_batch(keys.iter().map(String::as_str)),
+            Self::External { .. } => self.read_external_batch(&keys.iter().map(String::as_str).collect::<Vec<_>>()),
             Self::Single(storage) => storage.get_batch(keys),
             Self::Multi(storage) => storage.get_batch(keys),
         }
@@ -3219,7 +3232,7 @@ impl SsdTierStore {
     fn get_unique_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         match self {
             Self::Disabled { .. } => Ok(vec![None; keys.len()]),
-            Self::External { .. } => self.read_external_batch(keys.iter().copied()),
+            Self::External { .. } => self.read_external_batch(keys),
             Self::Single(storage) => storage.get_unique_batch_refs(keys),
             Self::Multi(storage) => storage.get_unique_batch(keys),
         }
@@ -3229,7 +3242,7 @@ impl SsdTierStore {
         if fill_cache { return self.get_unique_batch(keys); }
         match self {
             Self::Disabled { .. } => Ok(vec![None; keys.len()]),
-            Self::External { .. } => self.read_external_batch(keys.iter().copied()),
+            Self::External { .. } => self.read_external_batch(keys),
             Self::Single(storage) => storage.get_unique_batch_refs_with_cache_fill(keys, false),
             Self::Multi(storage) => storage.get_unique_batch_with_cache_fill(keys, false),
         }
@@ -3254,7 +3267,12 @@ impl SsdTierStore {
     fn put_batch(&mut self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
         match self {
             Self::Disabled { .. } => Ok(()),
-            Self::External { .. } => entries.into_iter().try_for_each(|(key, value)| self.put(&key, value)),
+            Self::External { store, started, .. } => {
+                if !*started {
+                    return Err(CacheError::Stopped);
+                }
+                store.put_batch(entries)
+            }
             Self::Single(storage) => storage.put_batch(entries).map(|_| ()),
             Self::Multi(storage) => storage.put_batch(entries).map(|_| ()),
         }
@@ -3321,12 +3339,21 @@ impl SsdTierStore {
             Self::Multi(storage) => storage.visit_recovery_view_data(callback),
         }
     }
-    fn read_external_batch<'a>(&self, keys: impl Iterator<Item = &'a str>) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
-        keys.map(|key| match self.get_owned(key) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(CacheError::NotFound) => Ok(None),
-            Err(error) => Err(error),
-        }).collect()
+    fn read_external_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        match self {
+            Self::External { store, started: true, .. } => {
+                let values = store.get_batch(keys)?;
+                if values.len() != keys.len() {
+                    return Err(CacheError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "SSD backend returned the wrong number of batch results",
+                    )));
+                }
+                Ok(values)
+            }
+            Self::External { started: false, .. } => Err(CacheError::Stopped),
+            _ => unreachable!("external SSD batch dispatch"),
+        }
     }
 }
 
@@ -16090,4 +16117,49 @@ fn two_queue_sharded_configuration_reaches_every_dram_tier() {
         shard.inner.read().unwrap().memory_two_queue.as_ref()
             .is_some_and(|policy| policy.refresh_millis == 60_000)
     }));
+}
+#[cfg(test)]
+mod external_ssd_batch_contract_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct ShortBatchStore;
+
+    impl SsdBlockStore for ShortBatchStore {
+        fn get(&self, _: &str) -> Result<Vec<u8>, CacheError> {
+            Err(CacheError::NotFound)
+        }
+        fn get_batch(&self, _: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+            Ok(Vec::new())
+        }
+        fn put(&self, _: &str, _: Vec<u8>) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn reset(&self) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn visit(&self, _: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn short_batch_is_an_error_instead_of_a_missing_key() {
+        let store = SsdTierStore::External {
+            store: Arc::new(ShortBatchStore),
+            started: true,
+            #[cfg(feature = "rocksdb-ssd")]
+            write_policy: SsdWritePolicy::default(),
+        };
+        assert!(matches!(
+            store.get_unique_batch(&["expected"]),
+            Err(CacheError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
 }
