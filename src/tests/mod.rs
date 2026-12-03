@@ -14961,6 +14961,9 @@ mod tests {
         let shared = cache
             .get_memory_shared(&key)
             .expect("the key is memory-resident");
+        let (tiered, tier) = cache.get_shared_with_tier(&key).unwrap().unwrap();
+        assert_eq!(tier, CacheReadTier::Memory);
+        assert!(Arc::ptr_eq(&shared, &tiered));
         assert_eq!(shared.len(), 512);
         assert_eq!(
             cache.get_memory(&key).as_deref(),
@@ -14997,10 +15000,11 @@ mod tests {
         park_on_ssd(&cache, &key, b"payload");
 
         let before = cache.stats();
-        let value = cache
-            .get_shared(&key)
-            .expect("get_shared")
+        let (value, tier) = cache
+            .get_shared_with_tier(&key)
+            .expect("get_shared_with_tier")
             .expect("the key is on SSD");
+        assert_eq!(tier, CacheReadTier::Ssd);
         let after = cache.stats();
 
         assert_eq!(
@@ -27249,10 +27253,11 @@ fn a_shared_read_from_pmem_refills_memory_without_copying_fallback() {
     assert_eq!(cache.peek_tier(&key), Some(CacheReadTier::Pmem));
 
     let before = cache.stats();
-    let shared = cache
-        .get_shared(&key)
-        .expect("get_shared")
+    let (shared, tier) = cache
+        .get_shared_with_tier(&key)
+        .expect("get_shared_with_tier")
         .expect("pmem value");
+    assert_eq!(tier, CacheReadTier::Pmem);
     let after = cache.stats();
 
     assert_eq!(&*shared, payload.as_slice());
