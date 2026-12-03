@@ -5102,6 +5102,15 @@ impl MultiLayerCache {
     /// holder of one of these keeps reading the bytes it asked for even if the key is overwritten or
     /// evicted meanwhile. That is the same guarantee the copy gave, without the copy.
     pub fn get_shared(&self, key: &CacheKey) -> Result<Option<std::sync::Arc<[u8]>>, CacheError> {
+        Ok(self.get_shared_with_tier(key)?.map(|(value, _)| value))
+    }
+
+    /// Returns shared immutable bytes and the tier that served this read.
+    /// If the read promotes the value, the reported tier is its original tier.
+    pub fn get_shared_with_tier(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Option<(Arc<[u8]>, CacheReadTier)>, CacheError> {
         self.emit_access_record(CacheAccessRecordKind::Get, key);
         let started = Instant::now();
         let now_millis = CoarseClock::now_millis();
@@ -5216,7 +5225,7 @@ impl MultiLayerCache {
                                 }
                             }
                         }
-                        return Ok(Some(value));
+                        return Ok(Some((value, tier)));
                     }
                     let mut inner = self.inner.write().expect("cache lock poisoned");
                     inner.read_counters.pmem_hits.add(1);
@@ -5230,7 +5239,7 @@ impl MultiLayerCache {
                 }
                 CacheReadTier::Ssd => unreachable!("resident probe never returns SSD"),
             }
-            return Ok(Some(value));
+            return Ok(Some((value, tier)));
         }
 
         let (block, probe_epoch) = {
@@ -5278,7 +5287,7 @@ impl MultiLayerCache {
                             HitOutcome::NeedsMetadata => inner.record_hit(key, value.len()),
                         }
                     }
-                    return Ok(Some(value));
+                    return Ok(Some((value, CacheReadTier::Ssd)));
                 }
                 let mut inner = self.inner.write().expect("cache lock poisoned");
                 inner.read_counters.disk_hits.add(1);
@@ -5302,7 +5311,7 @@ impl MultiLayerCache {
                 inner.record_refill_latency(started);
                 drop(inner);
                 self.drain_eviction_records();
-                Ok(Some(value))
+                Ok(Some((value, CacheReadTier::Ssd)))
             }
             None => {
                 let inner = self.inner.read().expect("cache lock poisoned");
@@ -11809,6 +11818,14 @@ impl ShardedMultiLayerCache {
     /// The cached bytes, shared rather than copied. See the per-shard `get_shared`.
     pub fn get_shared(&self, key: &CacheKey) -> Result<Option<std::sync::Arc<[u8]>>, CacheError> {
         self.shard_for_key(key).get_shared(key)
+    }
+
+    /// Returns shared immutable bytes and the tier that served this read.
+    pub fn get_shared_with_tier(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Option<(Arc<[u8]>, CacheReadTier)>, CacheError> {
+        self.shard_for_key(key).get_shared_with_tier(key)
     }
 
     /// Batched shared reads, preserving input order and duplicate positions.
