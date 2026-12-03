@@ -1491,7 +1491,7 @@ impl PoolBasedMemoryAllocatorBase {
         object_len: usize,
     ) -> Result<Self, CacheError> {
         let slab_bytes = SlabSizeClasses::SLAB_BYTES;
-        if capacity_bytes == 0 || capacity_bytes % slab_bytes != 0 {
+        if capacity_bytes == 0 || !capacity_bytes.is_multiple_of(slab_bytes) {
             return Err(CacheError::InvalidConfig(
                 "slab allocator capacity must be a nonzero multiple of the slab size".into(),
             ));

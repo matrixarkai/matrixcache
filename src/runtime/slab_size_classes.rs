@@ -22,7 +22,7 @@ impl SlabSizeClasses {
         if min < 64
             || min > max
             || max > Self::SLAB_BYTES
-            || min % Self::ALIGNMENT != 0
+            || !min.is_multiple_of(Self::ALIGNMENT)
             || !growth.is_finite()
             || growth <= 1.0
         {
