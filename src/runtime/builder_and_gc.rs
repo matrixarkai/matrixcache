@@ -2952,7 +2952,7 @@ impl CacheInner {
             // An external cache can reclaim the block while it is resident
             // in DRAM. Only a definitive miss permits replacing the copy.
             let store_key = Self::inline_ssd_store_key(key);
-            if !matches!(store.get(Self::inline_ssd_store_key_str(&store_key)), Err(CacheError::NotFound))
+            if !matches!(store.probe(Self::inline_ssd_store_key_str(&store_key)), Err(CacheError::NotFound))
                 || self.append_disk_manifest_delete(key).is_err()
             {
                 return false;
