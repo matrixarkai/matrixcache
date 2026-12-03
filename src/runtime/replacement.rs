@@ -3250,6 +3250,7 @@ pub struct ConcurrentReplacementSlru {
 
 /// A periodic slab maintenance task. Dropping it stops the worker.
 #[must_use = "keep the worker handle alive to continue slab maintenance"]
+#[derive(Debug)]
 pub struct SlabRebalanceWorker {
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,

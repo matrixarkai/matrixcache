@@ -1380,7 +1380,8 @@ impl CacheInner {
                     return MemoryPayload::Heap(value);
                 }
                 return MemoryPayload::Slab(Box::new(SlabMemoryPayload {
-                    bytes: allocation.into_bytes(),
+                    bytes: allocation.clone().into_bytes(),
+                    allocation,
                     slot_bytes,
                     shared: std::sync::OnceLock::new(),
                 }));
@@ -1938,9 +1939,9 @@ enum MemoryPayload {
     Slab(Box<SlabMemoryPayload>),
 }
 
-#[derive(Debug)]
 struct SlabMemoryPayload {
     bytes: bytes::Bytes,
+    allocation: SlabAllocation,
     slot_bytes: usize,
     shared: std::sync::OnceLock<Arc<[u8]>>,
 }
@@ -8700,6 +8701,78 @@ impl MultiLayerCache {
         }
         self.inner.write().expect("cache lock poisoned").memory_slab_pool = Some((arena, pool));
         Ok(())
+    }
+
+    /// Demote up to `limit` unpinned DRAM entries from slabs marked for release.
+    /// Owning byte views keep detached slots live until their last reference drops.
+    pub fn evict_draining_dram_slabs(&self, limit: usize) -> usize {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        let Some((arena, _)) = &inner.memory_slab_pool else {
+            return 0;
+        };
+        if limit == 0 || !inner.started {
+            return 0;
+        }
+        let draining = arena.draining_slab_indices();
+        if draining.is_empty() {
+            return 0;
+        }
+        let victims: Vec<_> = inner.memory.iter()
+            .filter(|(key, resident)| {
+                matches!(&resident.value, MemoryPayload::Slab(value)
+                    if value.allocation.belongs_to(arena)
+                        && draining.binary_search(&value.allocation.slab_index()).is_ok())
+                    && !inner.is_pinned(key)
+            })
+            .take(limit)
+            .map(|(key, _)| Arc::clone(key))
+            .collect();
+        let started = Instant::now();
+        let mut evicted = 0;
+        for key in victims {
+            let still_draining = inner.memory.get(key.as_ref()).is_some_and(|resident| {
+                matches!(&resident.value, MemoryPayload::Slab(value) if value.allocation.is_on_draining_slab())
+            });
+            if still_draining && inner.evict_memory_resident(&key, None, started) {
+                evicted += 1;
+            }
+        }
+        drop(inner);
+        self.drain_eviction_records();
+        evicted
+    }
+
+    /// Periodically demote entries from marked DRAM slabs. Hold the worker
+    /// handle to keep it running. Callers choose the cadence and batch limit.
+    pub fn start_dram_slab_rebalance_worker(
+        &self,
+        limit: usize,
+        interval: Duration,
+    ) -> Result<SlabRebalanceWorker, CacheError> {
+        if limit == 0 {
+            return Err(CacheError::InvalidConfig("DRAM slab drain limit must be positive".into()));
+        }
+        let cache = self.worker_weak();
+        let interval = interval.max(Duration::from_millis(1));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new().name("matrixcache-dram-slab-rebalance".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let Some(cache) = cache.upgrade() else { break };
+                    let pending = {
+                        let inner = cache.inner.read().expect("cache lock poisoned");
+                        inner.started && inner.memory_slab_pool.as_ref()
+                            .is_some_and(|(arena, _)| arena.has_draining_slabs())
+                    };
+                    if pending {
+                        cache.evict_draining_dram_slabs(limit);
+                    }
+                    drop(cache);
+                    std::thread::park_timeout(interval);
+                }
+            })?;
+        Ok(SlabRebalanceWorker { stop, thread: Some(thread) })
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
