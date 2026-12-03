@@ -676,17 +676,23 @@ impl ReplacementTinyLfu {
         {
             return false;
         }
-        let in_main = self.main.move_to_back(key);
-        if !(in_main || self.tiny.move_to_back(key)
-            || self.protection.as_mut().is_some_and(|segment| segment.order.move_to_back(key)))
-        {
-            return false;
-        }
-        if in_main && self.protection.is_some() {
-            let previous = self.frequency.record_with_estimate::<true>(key);
-            self.maybe_protect(key, previous);
-        } else {
+        if let Some(protection) = &mut self.protection {
+            if let Some(&node) = self.main.index.get(key) {
+                let previous = self.frequency.record_with_estimate::<true>(key);
+                if previous > protection.frequency_threshold {
+                    self.promote_to_protected(key);
+                } else {
+                    self.main.move_known_to_back(node);
+                }
+            } else if self.tiny.move_to_back(key) || protection.order.move_to_back(key) {
+                self.frequency.record(key);
+            } else {
+                return false;
+            }
+        } else if self.main.move_to_back(key) || self.tiny.move_to_back(key) {
             self.frequency.record(key);
+        } else {
+            return false;
         }
         if self.refresh_millis != 0 {
             if let Some(last) = self.last_read_update.get_mut(key) {
@@ -701,16 +707,9 @@ impl ReplacementTinyLfu {
         true
     }
 
-    fn maybe_protect(&mut self, key: &CacheKey, previous_frequency: u32) {
-        let Some(segment) = &mut self.protection else {
-            return;
-        };
-        // Compare before recording this hit, as CacheLib does.
-        if previous_frequency <= segment.frequency_threshold {
-            return;
-        }
-        let shared = self.main.shared_handle(key).expect("probation read");
-        self.main.remove(key);
+    fn promote_to_protected(&mut self, key: &CacheKey) {
+        let segment = self.protection.as_mut().expect("protection enabled");
+        let shared = self.main.remove_shared(key).expect("probation read");
         segment.order.push_back_if_absent_shared(shared);
         let limit = (segment.order.len() + self.main.len()) * segment.percent / 100;
         if segment.order.len() > limit {
