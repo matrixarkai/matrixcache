@@ -153,15 +153,7 @@ impl FrequencySketch {
     /// functions for this purpose (Kirsch and Mitzenmacher), which is how
     /// production Bloom filters and sketches are built.
     fn positions(&self, key: &CacheKey) -> [usize; SKETCH_HASHES] {
-        let mut identity = xxh32_with_seed(key.namespace.as_bytes(), 0);
-        identity = xxh32_with_seed(&key.shard_id.to_le_bytes(), identity);
-        identity = xxh32_with_seed(key.record_key.as_bytes(), identity);
-        let first = xxh32_with_seed(key.selector.as_bytes(), identity) as usize;
-        // Forced odd: with a power-of-two width an even step could be congruent
-        // to zero, collapsing all four positions onto one counter and turning
-        // the minimum of four into a minimum of one.
-        let step =
-            (xxh32_with_seed(key.selector.as_bytes(), identity ^ 0x9E37_79B9) as usize) | 1;
+        let (first, step) = frequency_hash_parts(key);
         let mut out = [0_usize; SKETCH_HASHES];
         for (row, slot) in out.iter_mut().enumerate() {
             *slot = first.wrapping_add(row.wrapping_mul(step)) & self.mask;
@@ -283,5 +275,75 @@ impl FrequencySketch {
     /// Accesses recorded since the last halving.
     pub fn window(&self) -> u64 {
         self.window.load(Ordering::Relaxed)
+    }
+}
+
+fn frequency_hash_parts(key: &CacheKey) -> (usize, usize) {
+    let mut identity = xxh32_with_seed(key.namespace.as_bytes(), 0);
+    identity = xxh32_with_seed(&key.shard_id.to_le_bytes(), identity);
+    identity = xxh32_with_seed(key.record_key.as_bytes(), identity);
+    let first = xxh32_with_seed(key.selector.as_bytes(), identity) as usize;
+    // An odd stride keeps the row positions distinct in the shared table.
+    let step = (xxh32_with_seed(key.selector.as_bytes(), identity ^ 0x9E37_79B9) as usize) | 1;
+    (first, step)
+}
+
+/// TinyLFU updates happen with exclusive cache ownership. Its four rows use
+/// ordinary counters and age at the same resident-count thresholds as CacheLib.
+#[derive(Debug)]
+struct TinyLfuFrequency {
+    rows: [Vec<u32>; SKETCH_HASHES],
+    capacity: usize,
+    window: u64,
+    max_window: u64,
+}
+
+impl TinyLfuFrequency {
+    fn new(entries: usize) -> Self {
+        let capacity = entries.max(100);
+        let max_window = (capacity as u64).saturating_mul(WINDOW_TO_CAPACITY_RATIO);
+        let width = ((std::f64::consts::E * max_window as f64 / 5.0) as usize).next_power_of_two();
+        Self {
+            rows: std::array::from_fn(|_| vec![0; width]),
+            capacity,
+            window: 0,
+            max_window,
+        }
+    }
+
+    fn grow_for_residents(&mut self, residents: usize) {
+        if residents >= self.capacity.saturating_mul(2) {
+            *self = Self::new(residents);
+        }
+    }
+
+    fn record(&mut self, key: &CacheKey) {
+        let (first, step) = frequency_hash_parts(key);
+        let mask = self.rows[0].len() - 1;
+        for (row, counters) in self.rows.iter_mut().enumerate() {
+            let index = first.wrapping_add(row.wrapping_mul(step)) & mask;
+            let count = &mut counters[index];
+            *count = count.saturating_add(1);
+        }
+        self.window += 1;
+        if self.window == self.max_window {
+            self.window >>= 1;
+            for count in self.rows.iter_mut().flatten() {
+                *count >>= 1;
+            }
+        }
+    }
+
+    fn estimate(&self, key: &CacheKey) -> u32 {
+        let (first, step) = frequency_hash_parts(key);
+        let mask = self.rows[0].len() - 1;
+        self.rows.iter().enumerate()
+            .map(|(row, counters)| counters[first.wrapping_add(row.wrapping_mul(step)) & mask])
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn footprint_bytes(&self) -> usize {
+        self.rows.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<u32>()
     }
 }
