@@ -83,7 +83,7 @@ fn record_presence_remains_true_until_the_final_tier_copy_is_removed() {
     let key = Arc::new(query_key(1, "hash", "row", "a"));
     {
         let mut inner = cache.inner.write().unwrap();
-        inner.make_resident(key.clone(), Arc::from([1; 16]));
+        inner.make_resident(key.clone(), MemoryPayload::Heap(Arc::from([1; 16])));
         inner.make_pmem_resident(key.clone(), Arc::from([1; 16]));
         inner.insert_disk_index(key.clone(), 16);
         inner.take_resident(&key);
@@ -313,7 +313,7 @@ fn record_key_index_removes_only_the_last_tier_copy() {
     let key = Arc::new(query_key(1, "hash", "record", "field"));
     {
         let mut inner = cache.inner.write().unwrap();
-        inner.make_resident(Arc::clone(&key), Arc::from([7; 16]));
+        inner.make_resident(Arc::clone(&key), MemoryPayload::Heap(Arc::from([7; 16])));
         inner.make_pmem_resident(Arc::clone(&key), Arc::from([7; 16]));
         inner.insert_disk_index(Arc::clone(&key), 16);
         inner.take_resident(&key);
@@ -323,14 +323,14 @@ fn record_key_index_removes_only_the_last_tier_copy() {
         inner.remove_disk_index(&key);
         assert_eq!(inner.record_key_index.keys().count(), 0);
         // Overwrites and tier clears must preserve another tier's membership.
-        inner.make_resident(Arc::clone(&key), Arc::from([8; 16]));
-        inner.make_resident(Arc::clone(&key), Arc::from([9; 16]));
+        inner.make_resident(Arc::clone(&key), MemoryPayload::Heap(Arc::from([8; 16])));
+        inner.make_resident(Arc::clone(&key), MemoryPayload::Heap(Arc::from([9; 16])));
         inner.make_pmem_resident(Arc::clone(&key), Arc::from([9; 16]));
         inner.clear_resident();
         assert_eq!(inner.record_key_index.keys().count(), 1);
         inner.clear_pmem_resident();
         assert_eq!(inner.record_key_index.keys().count(), 0);
-        inner.make_resident(Arc::clone(&key), Arc::from([9; 16]));
+        inner.make_resident(Arc::clone(&key), MemoryPayload::Heap(Arc::from([9; 16])));
         inner.clear_all_locked(false).unwrap();
         assert!(inner.record_key_index.namespaces.contains_key("hash"));
         assert_eq!(inner.record_key_index.keys().count(), 0);

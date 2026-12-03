@@ -2703,7 +2703,7 @@ impl CacheInner {
         }
         // Before the tier is full the entry count is still a guess, and a
         // guess is what this is correcting.
-        if self.memory.is_empty() || self.memory_bytes < self.memory_capacity_bytes {
+        if self.memory.is_empty() || self.charged_memory_bytes() < self.memory_capacity_bytes {
             return;
         }
         self.sketch_sized_from_what_is_resident = true;
@@ -2731,12 +2731,12 @@ impl CacheInner {
     ///
     /// Returns true when the filter is off, when there is room, or when there
     /// is no victim to compare against -- an empty cache admits, as it must.
-    fn candidate_beats_the_victim(&self, key: &CacheKey, value_len: usize) -> bool {
+    fn candidate_beats_the_victim(&self, key: &CacheKey, value_charge: usize) -> bool {
         if self.memory_tiny_lfu.is_some() || !self.admission_filter_enabled {
             return true;
         }
         // Nothing has to be evicted, so nothing has to be compared.
-        if self.memory_bytes + value_len <= self.memory_capacity_bytes {
+        if self.charged_memory_bytes().saturating_add(value_charge) <= self.memory_capacity_bytes {
             return true;
         }
         if let Some(policy) = &self.memory_two_queue {
@@ -2855,11 +2855,13 @@ impl CacheInner {
             self.stats.eviction_oversize += 1;
             return false;
         }
+        let value = self.memory_payload(value);
+        let charge = value_len + value.slot_padding_bytes();
         if self.memory_tiny_lfu.is_some() && !self.memory.contains_key(key) {
             // CacheLib makes room for a new item before linking it into Tiny.
-            let limit = self.memory_capacity_bytes - value_len;
+            let limit = self.memory_capacity_bytes - charge;
             self.evict_memory_to_limit_since(limit, eviction_started);
-            if self.memory_bytes > limit {
+            if self.charged_memory_bytes() > limit {
                 self.stats.memory_admission_rejected += 1;
                 return false;
             }
@@ -2871,7 +2873,7 @@ impl CacheInner {
         // able to earn its way in, or the filter is a permanent ban rather than
         // a comparison.
         self.access_frequency.record(key);
-        if !self.candidate_beats_the_victim(key, value_len) {
+        if !self.candidate_beats_the_victim(key, charge) {
             self.stats.memory_admission_rejected += 1;
             return false;
         }
@@ -2881,7 +2883,7 @@ impl CacheInner {
         // whatever already holds this key -- the metadata map, if the write
         // path reached it first.
         let shared = self.shared_key(key);
-        if let Some(old_len) = self.make_resident(Arc::clone(&shared), Arc::clone(&value)) {
+        if let Some(old_len) = self.make_resident(Arc::clone(&shared), value) {
             self.memory_bytes = self.memory_bytes.saturating_sub(old_len);
             // An overwrite is an access. The access order alone does not settle
             // it -- the eviction score weighs hotness before recency, so a
@@ -3362,8 +3364,8 @@ impl CacheInner {
     }
 
     fn evict_memory_to_limit_since(&mut self, limit: usize, eviction_started: Instant) {
-        while self.memory_bytes > limit {
-            let before = self.memory_bytes;
+        while self.charged_memory_bytes() > limit {
+            let before = self.charged_memory_bytes();
             let Some((victim, reason, pinned_skips)) = self.select_memory_eviction_victim() else {
                 self.stats.eviction_pinned_skips =
                     self.stats.eviction_pinned_skips.saturating_add(1);
@@ -3401,7 +3403,7 @@ impl CacheInner {
             // PMEM tier, which the helper asks about.
             self.forget_metadata_unless_resident(&victim);
             self.record_eviction_latency(eviction_started);
-            if self.memory_bytes == before {
+            if self.charged_memory_bytes() == before {
                 break;
             }
         }
@@ -4488,7 +4490,7 @@ impl CacheInner {
     /// Cheap on purpose. This is read on every release, under a lock the
     /// release already holds, and it is three integer comparisons.
     fn over_a_capacity(&self) -> bool {
-        self.memory_bytes > self.memory_capacity_bytes
+        self.charged_memory_bytes() > self.memory_capacity_bytes
             || self.pmem_bytes > self.pmem_capacity_bytes
             || self.ssd_bytes > self.ssd_capacity_bytes as u64
     }

@@ -15793,9 +15793,38 @@ mod tests {
     }
 
     #[test]
+    fn dram_budget_charges_slab_padding_and_heap_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(144, dir.path());
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::generate(72, capacity, 1.25, false).unwrap();
+        let pool = arena.add_pool("dram", capacity, classes.clone()).unwrap();
+        let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let keys = ["slab-a", "slab-b", "slab-c"].map(|name| CacheKey::string(1, name));
+        for key in &keys {
+            cache.put_memory_only(key.clone(), vec![7; 8]);
+        }
+        assert_eq!(cache.charged_dram_bytes(), 144);
+        assert_eq!(cache.stats().memory_bytes, 16);
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 2);
+
+        assert!(arena.transfer(pool, receiver, capacity).unwrap());
+        let fallback = CacheKey::string(1, "fallback");
+        cache.put_memory_only(fallback.clone(), vec![9; 8]);
+        assert_eq!(cache.charged_dram_bytes(), 80);
+        assert_eq!(cache.get_memory_bytes(&fallback).unwrap().as_ref(), &[9; 8]);
+        cache.remove(&fallback).unwrap();
+        assert_eq!(cache.charged_dram_bytes(), 72);
+        cache.clear_memory_for_test();
+        assert_eq!(cache.charged_dram_bytes(), 0);
+    }
+
+    #[test]
     fn main_dram_slab_residency_and_legacy_reads_survive_overwrite() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = MultiLayerCache::new(64, dir.path());
+        let cache = MultiLayerCache::new(256, dir.path());
         let capacity = SlabSizeClasses::SLAB_BYTES;
         let arena = Arc::new(SlabArena::new(capacity));
         let classes = SlabSizeClasses::generate(72, capacity, 1.25, false).unwrap();

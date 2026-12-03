@@ -1328,8 +1328,8 @@ impl CacheInner {
         self.memory.get(key).map(|resident| resident.value.shared())
     }
 
-    fn resident_value_mut(&mut self, key: &CacheKey) -> Option<&mut MemoryPayload> {
-        self.memory.get_mut(key).map(|resident| &mut resident.value)
+    fn charged_memory_bytes(&self) -> usize {
+        self.memory_bytes.saturating_add(self.memory_slot_padding_bytes)
     }
 
     /// Every value the memory tier holds.
@@ -1375,8 +1375,13 @@ impl CacheInner {
     fn memory_payload(&self, value: Arc<[u8]>) -> MemoryPayload {
         if let Some((arena, pool)) = &self.memory_slab_pool {
             if let Ok(allocation) = arena.allocate(*pool, value.len(), &value) {
+                let slot_bytes = allocation.slot_bytes();
+                if slot_bytes > self.memory_capacity_bytes {
+                    return MemoryPayload::Heap(value);
+                }
                 return MemoryPayload::Slab(Box::new(SlabMemoryPayload {
                     bytes: allocation.into_bytes(),
+                    slot_bytes,
                     shared: std::sync::OnceLock::new(),
                 }));
             }
@@ -1389,12 +1394,14 @@ impl CacheInner {
     /// Returns the length this replaced, if the entry was already resident --
     /// in which case its metadata stays exactly as it was, because an
     /// overwrite is not a new entry and its hit history carries across.
-    fn make_resident(&mut self, key: Arc<CacheKey>, value: Arc<[u8]>) -> Option<usize> {
-        let value = self.memory_payload(value);
+    fn make_resident(&mut self, key: Arc<CacheKey>, value: MemoryPayload) -> Option<usize> {
+        self.memory_slot_padding_bytes += value.slot_padding_bytes();
         self.note_ssd_probe_mutation(&key);
         self.record_key_index.insert(&key);
         if let Some(resident) = self.memory.get_mut(key.as_ref()) {
-            return Some(std::mem::replace(&mut resident.value, value).as_ref().len());
+            let previous = std::mem::replace(&mut resident.value, value);
+            self.memory_slot_padding_bytes -= previous.slot_padding_bytes();
+            return Some(previous.len());
         }
         let meta = self
             .pmem
@@ -1415,6 +1422,7 @@ impl CacheInner {
     /// through a test helper that clears this tier.
     fn clear_resident(&mut self) {
         self.bump_ssd_probe_epoch();
+        self.memory_slot_padding_bytes = 0;
         let drained: Vec<(Arc<CacheKey>, MemoryResident)> = self.memory.drain().collect();
         for (held, resident) in drained {
             self.forget_record_key_if_absent(&held);
@@ -1438,6 +1446,7 @@ impl CacheInner {
     fn take_resident(&mut self, key: &CacheKey) -> Option<Arc<[u8]>> {
         self.note_ssd_probe_mutation(key);
         let (held, resident) = self.memory.remove_entry(key)?;
+        self.memory_slot_padding_bytes -= resident.value.slot_padding_bytes();
         self.forget_record_key_if_absent(key);
         if let Some(meta) = resident.meta {
             if let Some(pmem) = self.pmem.get_mut(key) {
@@ -1932,6 +1941,7 @@ enum MemoryPayload {
 #[derive(Debug)]
 struct SlabMemoryPayload {
     bytes: bytes::Bytes,
+    slot_bytes: usize,
     shared: std::sync::OnceLock<Arc<[u8]>>,
 }
 
@@ -1955,6 +1965,13 @@ impl AsRef<[u8]> for MemoryPayload {
 impl MemoryPayload {
     fn len(&self) -> usize {
         self.as_ref().len()
+    }
+
+    fn slot_padding_bytes(&self) -> usize {
+        match self {
+            Self::Heap(_) => 0,
+            Self::Slab(value) => value.slot_bytes - value.bytes.len(),
+        }
     }
 
     fn shared(&self) -> &Arc<[u8]> {
@@ -2099,6 +2116,7 @@ struct CacheInner {
     /// for entries held by neither resident tier.
     memory: AHashMap<Arc<CacheKey>, MemoryResident>,
     memory_slab_pool: Option<(Arc<SlabArena>, usize)>,
+    memory_slot_padding_bytes: usize,
     pmem: AHashMap<Arc<CacheKey>, PmemResident>,
     disk_index: AHashMap<Arc<CacheKey>, u64>,
     record_key_index: RecordKeyIndex,
@@ -3929,6 +3947,7 @@ impl MultiLayerCache {
                 block_options,
                 memory: AHashMap::new(),
                 memory_slab_pool: None,
+                memory_slot_padding_bytes: 0,
                 pmem: AHashMap::new(),
                 disk_index: AHashMap::new(),
                 record_key_index: RecordKeyIndex::default(),
@@ -8669,6 +8688,12 @@ impl MultiLayerCache {
             self.emit_access_record(CacheAccessRecordKind::Put, &key);
         }
         result
+    }
+
+    /// Bytes charged to DRAM admission and eviction, including slab slot padding.
+    /// The shared arena's retained slots and reserved capacity are tracked by pool stats.
+    pub fn charged_dram_bytes(&self) -> usize {
+        self.inner.read().expect("cache lock poisoned").charged_memory_bytes()
     }
 
     /// Store future DRAM residents in the supplied slab pool when it has space.
@@ -14256,7 +14281,7 @@ impl CacheInner {
         // Owns no heap -- a number, a flag, an atomic or an enum:
         //   `started`, `auto_recover_on_start`, `ssd_recover_in_background`,
         //   `ssd_recovery_batch_size`, `ssd_block_durability`,
-        //   `pmem_block_durability`, `memory_capacity_bytes`, `memory_bytes`,
+        //   `pmem_block_durability`, `memory_capacity_bytes`, `memory_bytes`, `memory_slot_padding_bytes`,
         //   `pmem_capacity_bytes`, `pmem_bytes`, `ssd_capacity_bytes`,
         //   `ssd_bytes`, `default_ttl_millis`, `ttl_in_use`,
         //   pin-registry atomics, `manifest_appends`,
@@ -15214,22 +15239,27 @@ impl CacheInner {
         let new_value = Arc::<[u8]>::from(new_value);
         match tier {
             CacheTier::Memory => {
-                let new_payload = self.memory_payload(Arc::clone(&new_value));
-                let replaced = {
-                    let Some(current) = self.resident_value_mut(key) else {
-                        return Err(CacheError::NotFound);
-                    };
-                    if !Arc::ptr_eq(current.shared(), &old_handle.value) {
-                        return Err(CacheError::ReplaceMismatch);
-                    }
-                    let replaced = current.len();
-                    *current = new_payload;
-                    replaced
-                };
-                self.memory_bytes = self
-                    .memory_bytes
-                    .saturating_sub(replaced)
-                    .saturating_add(new_value.len());
+                let current = &self.memory.get(key).ok_or(CacheError::NotFound)?.value;
+                if !current.holds_shared(&old_handle.value) {
+                    return Err(CacheError::ReplaceMismatch);
+                }
+                let replaced = current.len();
+                let old_padding = current.slot_padding_bytes();
+                let new_payload = self.memory_payload(new_value);
+                let new_padding = new_payload.slot_padding_bytes();
+                let new_len = new_payload.len();
+                let charged = self.charged_memory_bytes()
+                    .saturating_sub(replaced + old_padding)
+                    .saturating_add(new_len + new_padding);
+                if self.memory_slab_pool.is_some()
+                    && charged > self.memory_capacity_bytes
+                    && charged > self.charged_memory_bytes()
+                {
+                    return Err(CacheError::CapacityExceeded);
+                }
+                self.memory.get_mut(key).expect("resident validated").value = new_payload;
+                self.memory_slot_padding_bytes = self.memory_slot_padding_bytes - old_padding + new_padding;
+                self.memory_bytes = self.memory_bytes.saturating_sub(replaced).saturating_add(new_len);
                 Ok(())
             }
             CacheTier::Pmem => {
