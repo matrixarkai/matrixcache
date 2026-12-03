@@ -19,11 +19,13 @@ struct SlabPoolState {
     classes: SlabSizeClasses,
     target_bytes: usize,
     assigned_slabs: usize,
+    rebalance_classes: bool,
 }
 
 struct AllocationSlab {
     pool: usize,
     draining: bool,
+    reclassify_to: Option<usize>,
     slot_bytes: usize,
     unallocated: bytes::BytesMut,
     next_slot: usize,
@@ -61,6 +63,7 @@ impl AllocationSlab {
         }
         self.pool = pool;
         self.draining = false;
+        self.reclassify_to = None;
         self.slot_bytes = slot_bytes;
         self.next_slot = 0;
     }
@@ -222,6 +225,18 @@ impl SlabArena {
             .pool_stats(pool)
     }
 
+    /// On size-class exhaustion, drain a slab from another class in this pool.
+    /// Each pool keeps one pending move. The failed allocation can be retried
+    /// after the slab's handles are released. Disabling cancels a pending move.
+    pub fn set_pool_class_rebalancing(&self, pool: usize, enabled: bool) -> Result<(), CacheError> {
+        let mut state = self.state.lock().expect("slab arena lock poisoned");
+        state.pools.get_mut(pool).ok_or(CacheError::NotFound)?.rebalance_classes = enabled;
+        if !enabled {
+            state.cancel_class_rebalance(pool);
+        }
+        Ok(())
+    }
+
     pub fn allocate(
         &self,
         pool: usize,
@@ -242,10 +257,35 @@ impl SlabArena {
 }
 
 impl SlabArenaState {
+    fn cancel_class_rebalance(&mut self, pool: usize) {
+        for slab in self.slabs.iter_mut().filter(|slab| slab.pool == pool) {
+            slab.reclassify_to = None;
+        }
+    }
+
+    fn request_class_rebalance(&mut self, pool: usize, slot_bytes: usize) {
+        let owner = &self.pools[pool];
+        if !owner.rebalance_classes
+            || owner.assigned_slabs > owner.target_bytes / SlabSizeClasses::SLAB_BYTES
+            || self.slabs.iter().any(|slab| slab.pool == pool && slab.reclassify_to.is_some())
+        {
+            return;
+        }
+        if let Some(slab) = self.slabs.iter_mut()
+            .filter(|slab| slab.pool == pool && slab.slot_bytes != slot_bytes && !slab.draining)
+            .min_by_key(|slab| (slab.next_slot - slab.free.len()) * slab.slot_bytes)
+        {
+            slab.reclassify_to = Some(slot_bytes);
+        }
+    }
+
     fn update_draining_slabs(&mut self, pool: usize) {
         let owner = &self.pools[pool];
         let to_drain = owner.assigned_slabs
             .saturating_sub(owner.target_bytes / SlabSizeClasses::SLAB_BYTES);
+        if to_drain != 0 {
+            self.cancel_class_rebalance(pool);
+        }
         let mut candidates = self.slabs.iter().enumerate()
             .filter(|(_, slab)| slab.pool == pool)
             .map(|(index, slab)| {
@@ -308,6 +348,7 @@ impl SlabArenaState {
             classes,
             target_bytes,
             assigned_slabs: 0,
+            rebalance_classes: false,
         });
         Ok(pool)
     }
@@ -328,6 +369,7 @@ impl SlabArenaState {
         let reusable = self.slabs.iter().position(|slab| {
             slab.pool == pool
                 && !slab.draining
+                && slab.reclassify_to.is_none()
                 && slab.slot_bytes == slot_bytes
                 && (!slab.free.is_empty() || slab.next_slot < slots_per_slab)
         });
@@ -336,15 +378,23 @@ impl SlabArenaState {
         } else if let Some(empty) = self
             .slabs
             .iter()
-            .position(|slab| slab.pool == pool && !slab.draining && slab.is_empty())
+            .position(|slab| slab.pool == pool && !slab.draining && slab.is_empty()
+                && slab.reclassify_to.is_none_or(|target| target == slot_bytes))
         {
             self.slabs[empty].reset(pool, slot_bytes);
             empty
         } else {
             if target.assigned_slabs >= target.target_bytes / SlabSizeClasses::SLAB_BYTES {
+                self.request_class_rebalance(pool, slot_bytes);
                 return Err(CacheError::CapacityExceeded);
             }
-            let slab_id = self.claim_slab(pool, slot_bytes)?;
+            let slab_id = match self.claim_slab(pool, slot_bytes) {
+                Ok(slab) => slab,
+                Err(error) => {
+                    self.request_class_rebalance(pool, slot_bytes);
+                    return Err(error);
+                }
+            };
             self.pools[pool].assigned_slabs += 1;
             slab_id
         };
@@ -394,6 +444,7 @@ impl SlabArenaState {
             self.slabs.push(AllocationSlab {
                 pool,
                 draining: false,
+                reclassify_to: None,
                 slot_bytes,
                 unallocated,
                 next_slot: 0,
@@ -561,6 +612,33 @@ fn slab_donor_stops_refilling_transferred_capacity() {
     assert_eq!(received.as_slice().as_ptr(), slab_pointer);
     assert_eq!(arena.pool_usage(donor), Some((0, 0)));
     assert_eq!(arena.pool_usage(receiver), Some((bytes, 1)));
+}
+
+#[cfg(test)]
+#[test]
+fn slab_class_pressure_drains_a_sibling_without_invalidating_handles() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(bytes);
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let pool = arena.add_pool("pool", bytes, classes).unwrap();
+    let held = arena.allocate(pool, 72, b"retained").unwrap();
+    let pointer = held.as_slice().as_ptr();
+
+    assert!(matches!(arena.allocate(pool, 4096, b"large"), Err(CacheError::CapacityExceeded)));
+    drop(arena.allocate(pool, 72, b"still available").unwrap());
+    arena.set_pool_class_rebalancing(pool, true).unwrap();
+    assert!(matches!(arena.allocate(pool, 4096, b"large"), Err(CacheError::CapacityExceeded)));
+    assert!(matches!(arena.allocate(pool, 72, b"blocked"), Err(CacheError::CapacityExceeded)));
+    assert_eq!(held.as_slice(), b"retained");
+
+    arena.set_pool_class_rebalancing(pool, false).unwrap();
+    drop(arena.allocate(pool, 72, b"cancelled").unwrap());
+    arena.set_pool_class_rebalancing(pool, true).unwrap();
+    assert!(matches!(arena.allocate(pool, 4096, b"large"), Err(CacheError::CapacityExceeded)));
+    drop(held);
+    let large = arena.allocate(pool, 4096, b"large").unwrap();
+    assert_eq!(large.as_slice().as_ptr(), pointer);
+    assert_eq!(arena.pool_usage(pool), Some((bytes, 1)));
 }
 
 #[cfg(test)]
