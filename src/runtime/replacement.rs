@@ -544,6 +544,156 @@ impl ReplacementTwoQueue {
     }
 }
 
+/// Tiny and Main queue transitions used by CacheLib's MMTinyLFU.
+///
+/// Frequencies come from MatrixCache's sketch. The caller chooses which
+/// accesses to record and handles capacity pressure through eviction_order.
+#[derive(Debug)]
+pub struct ReplacementTinyLfu {
+    tiny: CacheKeyOrder,
+    main: CacheKeyOrder,
+    tiny_percent: usize,
+    newcomer_wins_on_tie: bool,
+    frequency: FrequencySketch,
+}
+
+impl ReplacementTinyLfu {
+    pub fn new(entries: usize, tiny_percent: usize, newcomer_wins_on_tie: bool) -> Option<Self> {
+        (1..=50).contains(&tiny_percent).then(|| Self {
+            tiny: CacheKeyOrder::new(),
+            main: CacheKeyOrder::new(),
+            tiny_percent,
+            newcomer_wins_on_tie,
+            frequency: FrequencySketch::with_capacity(entries),
+        })
+    }
+
+    pub fn insert(&mut self, key: CacheKey) -> bool {
+        if self.tiny.contains(&key) || self.main.contains(&key) {
+            return false;
+        }
+        self.frequency.record(&key);
+        self.tiny.push_back_if_absent_shared(Arc::new(key));
+        let limit = (self.tiny.len() + self.main.len()) * self.tiny_percent / 100;
+        if self.tiny.len() > limit {
+            let tail = self.tiny.pop_front_shared().expect("Tiny queue above limit");
+            self.main.push_back_if_absent_shared(tail);
+        } else if let (Some(tiny), Some(main)) = (self.tiny.front(), self.main.front()) {
+            if self.admit_to_main(tiny, main) {
+                let tiny = self.tiny.pop_front_shared().expect("Tiny tail");
+                let main = self.main.pop_front_shared().expect("Main tail");
+                self.main.push_back_if_absent_shared(tiny);
+                self.tiny.push_front_absent_shared(main);
+            } else {
+                let main = self.main.pop_front_shared().expect("Main tail");
+                self.main.push_back_if_absent_shared(main);
+            }
+        }
+        true
+    }
+
+    pub fn record_access(&mut self, key: &CacheKey) -> bool {
+        if !(self.tiny.move_to_back(key) || self.main.move_to_back(key)) {
+            return false;
+        }
+        self.frequency.record(key);
+        true
+    }
+
+    pub fn remove(&mut self, key: &CacheKey) -> bool {
+        self.tiny.remove(key) || self.main.remove(key)
+    }
+
+    pub fn eviction_order(&self) -> impl Iterator<Item = &CacheKey> {
+        let mut tiny = self.tiny.iter().peekable();
+        let mut main = self.main.iter().peekable();
+        std::iter::from_fn(move || match (tiny.peek(), main.peek()) {
+            (Some(candidate), Some(resident)) if self.admit_to_main(candidate, resident) => {
+                main.next()
+            }
+            (Some(_), _) => tiny.next(),
+            (None, _) => main.next(),
+        })
+    }
+
+    fn admit_to_main(&self, tiny: &CacheKey, main: &CacheKey) -> bool {
+        let tiny = self.frequency.estimate(tiny);
+        let main = self.frequency.estimate(main);
+        tiny > main || (self.newcomer_wins_on_tie && tiny == main)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_keeps_new_entries_and_prefers_colder_eviction_candidates() {
+    let mut queues = ReplacementTinyLfu::new(128, 50, false).unwrap();
+    let hot = CacheKey::string(0, "hot");
+    let cold = CacheKey::string(0, "cold");
+    assert!(queues.insert(hot.clone()));
+    for _ in 0..8 {
+        assert!(queues.record_access(&hot));
+    }
+    assert!(queues.insert(cold.clone()));
+    assert!(queues.tiny.contains(&cold));
+    assert!(queues.main.contains(&hot));
+    assert_eq!(queues.eviction_order().next(), Some(&cold));
+    assert!(!queues.insert(cold.clone()));
+    assert!(queues.remove(&cold));
+    assert!(!queues.record_access(&cold));
+    assert_eq!(queues.eviction_order().next(), Some(&hot));
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_tie_setting_changes_window_membership() {
+    let old = CacheKey::string(0, "old");
+    let new = CacheKey::string(0, "new");
+    for newcomer_wins in [false, true] {
+        let mut queues = ReplacementTinyLfu::new(128, 50, newcomer_wins).unwrap();
+        assert!(queues.insert(old.clone()));
+        assert!(queues.insert(new.clone()));
+        assert!(queues.tiny.contains(if newcomer_wins { &old } else { &new }));
+        assert!(queues.main.contains(if newcomer_wins { &new } else { &old }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_replays_cachelib_window_residency_trace() {
+    for newcomer_wins in [false, true] {
+        let mut queues = ReplacementTinyLfu::new(128, 20, newcomer_wins).unwrap();
+        let hot: Vec<_> = (0..128)
+            .map(|index| CacheKey::string(0, &format!("hot-{index}")))
+            .collect();
+        for key in &hot {
+            assert!(queues.insert(key.clone()));
+        }
+        for _ in 0..8 {
+            for key in &hot {
+                assert!(queues.record_access(key));
+            }
+        }
+        for index in 0..128 {
+            let victim = queues.eviction_order().next().unwrap().clone();
+            assert!(queues.remove(&victim));
+            let key = CacheKey::string(0, &format!("scan-{index}"));
+            assert!(queues.insert(key.clone()));
+            assert!(queues.eviction_order().any(|resident| *resident == key));
+            if let Some(hot_residents) = match index {
+                0 => Some(127),
+                25 | 127 => Some(103),
+                _ => None,
+            } {
+                let actual = hot.iter()
+                    .filter(|key| queues.tiny.contains(key) || queues.main.contains(key))
+                    .count();
+                assert_eq!(actual, hot_residents, "scan insertion {}", index + 1);
+                assert_eq!(queues.eviction_order().count(), 128);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn two_queue_replays_reference_eviction_order() {

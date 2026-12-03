@@ -3601,7 +3601,10 @@ impl CacheKeyOrder {
             self.link_access_front(node);
             return;
         }
-        let key = Arc::new(key);
+        self.push_front_absent_shared(Arc::new(key));
+    }
+
+    fn push_front_absent_shared(&mut self, key: Arc<CacheKey>) {
         let node = self.alloc(Arc::clone(&key));
         self.link_front(node);
         self.link_access_front(node);
