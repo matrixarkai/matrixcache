@@ -107,6 +107,10 @@ struct OwnedSlabSlot {
 }
 
 impl SlabAllocation {
+    fn belongs_to(&self, arena: &SlabArena) -> bool {
+        Arc::ptr_eq(&self.0.state, &arena.state)
+    }
+
     pub(crate) fn is_on_draining_slab(&self) -> bool {
         let state = self.0.state.lock().expect("slab arena lock poisoned");
         let slab = &state.slabs[self.0.allocation.slab];
@@ -157,6 +161,11 @@ impl Drop for SlabSlot {
 }
 
 impl SlabArena {
+    fn has_draining_slabs(&self) -> bool {
+        self.state.lock().expect("slab arena lock poisoned")
+            .slabs.iter().any(|slab| slab.draining || slab.reclassify_to.is_some())
+    }
+
     pub fn new(capacity_bytes: usize) -> Self {
         Self {
             state: Arc::new(Mutex::new(SlabArenaState::new(capacity_bytes))),
