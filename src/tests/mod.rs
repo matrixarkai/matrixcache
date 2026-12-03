@@ -27395,6 +27395,37 @@ fn a_shared_read_from_ssd_refills_memory_and_records_one_access() {
 }
 
 #[test]
+fn owning_batch_keeps_slab_views_and_refills_cold_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MultiLayerCache::new(1 << 20, dir.path());
+    let size = SlabSizeClasses::SLAB_BYTES;
+    let arena = Arc::new(SlabArena::new(size));
+    let classes = SlabSizeClasses::generate(72, size, 1.25, false).unwrap();
+    let pool = arena.add_pool("owning-batch", size, classes).unwrap();
+    cache.set_memory_slab_pool(arena, pool).unwrap();
+    let cold = CacheKey::string(1, "cold");
+    let missing = CacheKey::string(1, "missing");
+    cache.put_bypass_storage_for_tier(CacheTier::Ssd, cold.clone(), b"cold".to_vec()).unwrap();
+
+    let cold_batch = cache.get_bytes_batch_with_tier(&[missing.clone(), cold.clone()]).unwrap();
+    assert!(cold_batch[0].is_none());
+    let (cold_view, tier) = cold_batch[1].as_ref().unwrap();
+    assert_eq!((cold_view.as_ref(), *tier), (&b"cold"[..], CacheReadTier::Ssd));
+
+    let mixed = cache.get_bytes_batch_with_tier(&[cold.clone(), missing, cold.clone()]).unwrap();
+    let (first, tier) = mixed[0].as_ref().unwrap();
+    let (duplicate, _) = mixed[2].as_ref().unwrap();
+    assert_eq!((first.as_ref(), *tier), (&b"cold"[..], CacheReadTier::Memory));
+    assert_eq!(first.as_ptr(), duplicate.as_ptr());
+    assert!(mixed[1].is_none());
+    let inner = cache.inner.read().unwrap();
+    let MemoryPayload::Slab(resident) = &inner.memory[&cold].value else {
+        panic!("the refill did not install a slab resident");
+    };
+    assert!(resident.shared.get().is_none());
+}
+
+#[test]
 fn shared_batch_with_tier_preserves_mixed_hits_and_duplicate_positions() {
     let dir = tempfile::tempdir().unwrap();
     let cache = MultiLayerCache::new(1 << 20, dir.path());
