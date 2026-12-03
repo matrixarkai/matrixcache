@@ -15755,6 +15755,40 @@ mod tests {
     }
 
     #[test]
+    fn main_dram_slab_residency_and_legacy_reads_survive_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(64, dir.path());
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::generate(72, capacity, 1.25, false).unwrap();
+        let pool = arena.add_pool("dram", capacity, classes.clone()).unwrap();
+        let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let key = CacheKey::string(1, "slab");
+        cache.put(key.clone(), b"old value".to_vec()).unwrap();
+        let bytes = cache.get_memory_bytes(&key).unwrap();
+        assert_eq!(cache.get_memory_bytes(&key).unwrap().as_ptr(), bytes.as_ptr());
+        let legacy = cache.get_memory_shared(&key).unwrap();
+        assert!(Arc::ptr_eq(&legacy, &cache.get_memory_shared(&key).unwrap()));
+        assert_eq!(legacy.as_ref(), bytes.as_ref());
+        let slice = bytes.slice(4..);
+        drop(bytes);
+        cache.put_memory_only(key.clone(), b"new value".to_vec());
+        assert_eq!(cache.get_memory_bytes(&key).unwrap().as_ref(), b"new value");
+        assert_eq!(slice.as_ref(), b"value");
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 2);
+        drop(slice);
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 1);
+        assert_eq!(legacy.as_ref(), b"old value");
+
+        assert!(arena.transfer(pool, receiver, capacity).unwrap());
+        let fallback_key = CacheKey::string(1, "fallback");
+        cache.put_memory_only(fallback_key.clone(), b"heap".to_vec());
+        assert_eq!(cache.get_memory_bytes(&fallback_key).unwrap().as_ref(), b"heap");
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 1);
+    }
+
+    #[test]
     fn manual_pins_are_reference_counted() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(8, dir.path());
