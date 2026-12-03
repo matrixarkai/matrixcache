@@ -119,6 +119,10 @@ struct OwnedSlabSlot {
 }
 
 impl SlabAllocation {
+    fn slab_index(&self) -> usize {
+        self.0.allocation.slab
+    }
+
     fn belongs_to(&self, arena: &SlabArena) -> bool {
         Arc::ptr_eq(&self.0.state, &arena.state)
     }
@@ -173,6 +177,13 @@ impl Drop for SlabSlot {
 }
 
 impl SlabArena {
+    fn draining_slab_indices(&self) -> Vec<usize> {
+        self.state.lock().expect("slab arena lock poisoned")
+            .slabs.iter().enumerate()
+            .filter_map(|(index, slab)| (slab.draining || slab.reclassify_to.is_some()).then_some(index))
+            .collect()
+    }
+
     fn has_draining_slabs(&self) -> bool {
         self.state.lock().expect("slab arena lock poisoned")
             .slabs.iter().any(|slab| slab.draining || slab.reclassify_to.is_some())

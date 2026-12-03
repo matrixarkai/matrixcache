@@ -3373,38 +3373,42 @@ impl CacheInner {
                 .stats
                 .eviction_pinned_skips
                 .saturating_add(pinned_skips);
-            // Drop the victim from the order as it is taken. Selection reads
-            // that order, so leaving it until after the loop lets the next
-            // round pick the same key, whose bytes are already gone.
-            self.remove_memory_order_key(&victim);
-            let Some(old_value) = self.take_resident(&victim) else {
-                // A key the order still listed but the tier no longer holds.
-                // It is gone from the order now, so the next round makes
-                // progress rather than picking it again.
+            if !self.evict_memory_resident(&victim, Some(reason), eviction_started) {
                 continue;
-            };
-            self.memory_bytes = self.memory_bytes.saturating_sub(old_value.len());
-            // Answer not consulted: whatever tier this lands in is one
-            // the metadata rule below asks about.
-            let _ = self.demote_memory_victim(&victim, &old_value);
-            self.record_eviction(
-                CacheTier::Memory,
-                &victim,
-                old_value.as_ref(),
-                removal_cause(reason),
-            );
-            self.stats.memory_evictions = self.stats.memory_evictions.saturating_add(1);
-            self.stats.eviction_capacity = self.stats.eviction_capacity.saturating_add(1);
-            self.stats.memory_slot_evictions = self.stats.memory_slot_evictions.saturating_add(1);
-            self.record_memory_eviction_reason(reason);
-            // `demoted` is not tested any more: a demoted victim is in the
-            // PMEM tier, which the helper asks about.
-            self.forget_metadata_unless_resident(&victim);
-            self.record_eviction_latency(eviction_started);
+            }
             if self.charged_memory_bytes() == before {
                 break;
             }
         }
+    }
+
+    fn evict_memory_resident(
+        &mut self,
+        victim: &CacheKey,
+        capacity_reason: Option<EvictionReason>,
+        started: Instant,
+    ) -> bool {
+        self.remove_memory_order_key(victim);
+        let Some(value) = self.take_resident(victim) else {
+            return false;
+        };
+        self.memory_bytes = self.memory_bytes.saturating_sub(value.len());
+        self.demote_memory_victim(victim, &value);
+        self.record_eviction(
+            CacheTier::Memory,
+            victim,
+            value.as_ref(),
+            capacity_reason.map_or(CacheRemovalCause::Evicted, removal_cause),
+        );
+        self.stats.memory_evictions = self.stats.memory_evictions.saturating_add(1);
+        self.stats.memory_slot_evictions = self.stats.memory_slot_evictions.saturating_add(1);
+        if let Some(reason) = capacity_reason {
+            self.stats.eviction_capacity = self.stats.eviction_capacity.saturating_add(1);
+            self.record_memory_eviction_reason(reason);
+        }
+        self.forget_metadata_unless_resident(victim);
+        self.record_eviction_latency(started);
+        true
     }
 
     fn evict_pmem_to_capacity_since(&mut self, eviction_started: Instant) {

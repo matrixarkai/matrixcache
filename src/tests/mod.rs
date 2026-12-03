@@ -15793,6 +15793,62 @@ mod tests {
     }
 
     #[test]
+    fn dram_slab_class_drain_respects_the_batch_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(1024, dir.path());
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::from_sizes([72, capacity]).unwrap();
+        let pool = arena.add_pool("dram", capacity, classes).unwrap();
+        arena.set_pool_class_rebalancing(pool, true).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        cache.put_memory_only(CacheKey::string(1, "small-a"), vec![1; 8]);
+        cache.put_memory_only(CacheKey::string(1, "small-b"), vec![2; 8]);
+        assert!(matches!(arena.allocate(pool, capacity, b"large"), Err(CacheError::CapacityExceeded)));
+        assert_eq!(cache.evict_draining_dram_slabs(1), 1);
+        assert_eq!(cache.charged_dram_bytes(), 72);
+        assert!(matches!(arena.allocate(pool, capacity, b"large"), Err(CacheError::CapacityExceeded)));
+        assert_eq!(cache.evict_draining_dram_slabs(1), 1);
+        assert_eq!(cache.charged_dram_bytes(), 0);
+        assert_eq!(arena.allocate(pool, capacity, b"large").unwrap().slot_bytes(), capacity);
+    }
+
+    #[test]
+    fn dram_slab_worker_preserves_pins_and_releases_transferred_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(1024, dir.path());
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+        let donor = arena.add_pool("donor", capacity, classes.clone()).unwrap();
+        let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), donor).unwrap();
+        let key = CacheKey::string(1, "donor-entry");
+        let heap = CacheKey::string(1, "heap-entry");
+        cache.put_memory_only(key.clone(), b"donor".to_vec());
+        cache.put_memory_only(heap.clone(), vec![42; 100]);
+        let view = cache.get_memory_bytes(&key).unwrap();
+        let pin = cache.acquire(&key).unwrap().unwrap();
+        assert!(arena.transfer(donor, receiver, capacity).unwrap());
+        assert_eq!(cache.evict_draining_dram_slabs(8), 0);
+        assert!(cache.get_memory_bytes(&key).is_some());
+        cache.release(pin);
+        let worker = cache.start_dram_slab_rebalance_worker(8, Duration::from_millis(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.get_memory_bytes(&key).is_some() {
+            assert!(Instant::now() < deadline, "worker did not detach the eligible entry");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(worker);
+        assert_eq!(cache.get_memory_bytes(&heap).unwrap().as_ref(), &[42; 100]);
+        assert_eq!(cache.charged_dram_bytes(), 100);
+        assert_eq!(view.as_ref(), b"donor");
+        assert!(matches!(arena.allocate(receiver, 72, b"blocked"), Err(CacheError::CapacityExceeded)));
+        drop(view);
+        assert_eq!(arena.allocate(receiver, 72, b"ready").unwrap().as_slice(), b"ready");
+    }
+
+    #[test]
     fn detached_dram_payload_keeps_the_original_slab_view() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(1024, dir.path());
