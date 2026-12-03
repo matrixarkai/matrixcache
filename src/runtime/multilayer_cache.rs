@@ -3005,6 +3005,12 @@ struct StagedSsdBatchWrite {
 /// An evicted block must read as `CacheError::NotFound`.
 pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError>;
+    /// Verify that an exact key is readable without returning its payload.
+    /// Return `NotFound` only for a definitive miss, and propagate other read errors.
+    fn probe(&self, key: &str) -> Result<(), CacheError> {
+        self.get(key).map(drop)
+    }
+
     /// Returns one result per key in input order.
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         keys.iter().map(|key| match self.get(key) {
