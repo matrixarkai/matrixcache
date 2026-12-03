@@ -52,6 +52,7 @@ include!("core/rdma.rs");
 include!("core/concurrency_stats.rs");
 include!("runtime/allocators_executors.rs");
 include!("runtime/slab_size_classes.rs");
+include!("runtime/slab_arena.rs");
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
