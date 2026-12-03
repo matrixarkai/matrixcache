@@ -292,7 +292,7 @@ fn frequency_hash_parts(key: &CacheKey) -> (usize, usize) {
 /// ordinary counters and age at the same resident-count thresholds as CacheLib.
 #[derive(Debug)]
 struct TinyLfuFrequency {
-    counters: Vec<[u32; SKETCH_HASHES]>,
+    rows: [Vec<u32>; SKETCH_HASHES],
     capacity: usize,
     window: u64,
     max_window: u64,
@@ -304,7 +304,7 @@ impl TinyLfuFrequency {
         let max_window = (capacity as u64).saturating_mul(WINDOW_TO_CAPACITY_RATIO);
         let width = ((std::f64::consts::E * max_window as f64 / 5.0) as usize).next_power_of_two();
         Self {
-            counters: vec![[0; SKETCH_HASHES]; width],
+            rows: std::array::from_fn(|_| vec![0; width]),
             capacity,
             window: 0,
             max_window,
@@ -319,33 +319,31 @@ impl TinyLfuFrequency {
 
     fn record(&mut self, key: &CacheKey) {
         let (first, step) = frequency_hash_parts(key);
-        let mask = self.counters.len() - 1;
-        for row in 0..SKETCH_HASHES {
+        let mask = self.rows[0].len() - 1;
+        for (row, counters) in self.rows.iter_mut().enumerate() {
             let index = first.wrapping_add(row.wrapping_mul(step)) & mask;
-            let count = &mut self.counters[index][row];
+            let count = &mut counters[index];
             *count = count.saturating_add(1);
         }
         self.window += 1;
         if self.window == self.max_window {
             self.window >>= 1;
-            for counters in &mut self.counters {
-                for count in counters {
-                    *count >>= 1;
-                }
+            for count in self.rows.iter_mut().flatten() {
+                *count >>= 1;
             }
         }
     }
 
     fn estimate(&self, key: &CacheKey) -> u32 {
         let (first, step) = frequency_hash_parts(key);
-        let mask = self.counters.len() - 1;
-        (0..SKETCH_HASHES)
-            .map(|row| self.counters[first.wrapping_add(row.wrapping_mul(step)) & mask][row])
+        let mask = self.rows[0].len() - 1;
+        self.rows.iter().enumerate()
+            .map(|(row, counters)| counters[first.wrapping_add(row.wrapping_mul(step)) & mask])
             .min()
             .unwrap_or(0)
     }
 
     fn footprint_bytes(&self) -> usize {
-        self.counters.capacity() * std::mem::size_of::<[u32; SKETCH_HASHES]>()
+        self.rows.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<u32>()
     }
 }

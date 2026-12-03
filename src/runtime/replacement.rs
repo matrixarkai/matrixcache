@@ -714,7 +714,7 @@ fn tiny_lfu_tie_setting_changes_window_membership() {
 fn tiny_lfu_frequency_ages_wide_counters_and_grows_at_double_capacity() {
     let key = CacheKey::string(0, "hot");
     let mut sketch = TinyLfuFrequency::new(0);
-    let width = sketch.counters.len();
+    let width = sketch.rows[0].len();
     for _ in 0..3199 {
         sketch.record(&key);
     }
@@ -728,7 +728,7 @@ fn tiny_lfu_frequency_ages_wide_counters_and_grows_at_double_capacity() {
     assert_eq!(sketch.estimate(&key), 0);
     assert_eq!(sketch.window, 0);
     assert_eq!(sketch.max_window, 6400);
-    assert_eq!(sketch.counters.len(), 2 * width);
+    assert_eq!(sketch.rows[0].len(), 2 * width);
 }
 
 #[cfg(test)]
