@@ -744,7 +744,7 @@ fn metadata_has_one_authority_across_pmem_and_memory_transitions() {
 
     let pmem_value = inner.pmem_value(&key).unwrap().clone();
     let shared = inner.shared_key(&key);
-    inner.make_resident(shared, pmem_value);
+    inner.make_resident(shared, MemoryPayload::Heap(pmem_value));
     assert_eq!(metadata_homes(&inner), 1);
     assert!(inner.memory.get(&key).unwrap().meta.is_some());
     assert!(inner.pmem.get(&key).unwrap().meta.is_none());
