@@ -1345,15 +1345,59 @@ impl MemStorageAllocatorApi for JeAllocator {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PoolObject {
-    data: Vec<u8>,
+    data: PoolObjectStorage,
     requested_len: usize,
     sealed: bool,
     crc32: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+enum PoolObjectStorage {
+    Heap(Vec<u8>),
+    Slab(SlabAllocation),
+}
+
+impl std::fmt::Debug for PoolObjectStorage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PoolObjectStorage")
+            .field("len", &self.as_slice().len())
+            .finish()
+    }
+}
+
+impl PoolObjectStorage {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(data) => data,
+            Self::Slab(slot) => slot.slot_storage(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(data) => data,
+            Self::Slab(slot) => slot.exclusive_slot(),
+        }
+    }
+}
+
+struct FixedSlabBacking {
+    arena: SlabArena,
+    pool: usize,
+}
+
+impl std::fmt::Debug for FixedSlabBacking {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FixedSlabBacking")
+            .field("usage", &self.arena.pool_usage(self.pool))
+            .finish()
+    }
+}
+
+#[derive(Debug)]
 pub struct PoolBasedMemoryAllocatorBase {
     live: HashMap<AllocatorAddress, PoolObject>,
     free_list: Vec<AllocatorAddress>,
@@ -1365,6 +1409,40 @@ pub struct PoolBasedMemoryAllocatorBase {
     num_occupied_bytes: usize,
     num_allocated_objects: usize,
     num_freed_objects: usize,
+    slabs: Option<FixedSlabBacking>,
+}
+
+impl Clone for PoolBasedMemoryAllocatorBase {
+    fn clone(&self) -> Self {
+        let mut copy = if self.slabs.is_some() {
+            Self::with_slab_backing(self.capacity_bytes, self.max_thread_count, self.object_len)
+                .expect("existing slab configuration is valid")
+        } else {
+            Self::new(self.capacity_bytes, self.max_thread_count, self.object_len)
+        };
+        copy.free_list = self.free_list.clone();
+        copy.next_ptr = self.next_ptr;
+        copy.num_allocated_objects = self.num_allocated_objects;
+        copy.num_freed_objects = self.num_freed_objects;
+        copy.live = self.live.iter().map(|(&address, object)| {
+            let source = object.data.as_slice();
+            let data = match &copy.slabs {
+                Some(slabs) => PoolObjectStorage::Slab(
+                    slabs.arena.allocate(slabs.pool, self.object_len, source)
+                        .expect("copy has room for all live objects"),
+                ),
+                None => PoolObjectStorage::Heap(source.to_vec()),
+            };
+            (address, PoolObject {
+                data,
+                requested_len: object.requested_len,
+                sealed: object.sealed,
+                crc32: object.crc32,
+            })
+        }).collect();
+        copy.num_occupied_bytes = self.num_occupied_bytes;
+        copy
+    }
 }
 
 impl PoolBasedMemoryAllocatorBase {
@@ -1388,6 +1466,7 @@ impl PoolBasedMemoryAllocatorBase {
             num_occupied_bytes: 0,
             num_allocated_objects: 0,
             num_freed_objects: 0,
+            slabs: None,
         }
     }
 
@@ -1401,6 +1480,26 @@ impl PoolBasedMemoryAllocatorBase {
 
     pub fn with_capacity_and_object_len(capacity: usize, object_len: usize) -> Self {
         Self::new(capacity, Self::DEFAULT_MAX_THREAD_NUM, object_len)
+    }
+
+    /// Use a fixed-size slot in a physical DRAM slab for each object.
+    pub fn with_slab_backing(
+        capacity_bytes: usize,
+        max_thread_count: usize,
+        object_len: usize,
+    ) -> Result<Self, CacheError> {
+        let slab_bytes = SlabSizeClasses::SLAB_BYTES;
+        if capacity_bytes == 0 || capacity_bytes % slab_bytes != 0 {
+            return Err(CacheError::InvalidConfig(
+                "slab allocator capacity must be a nonzero multiple of the slab size".into(),
+            ));
+        }
+        let classes = SlabSizeClasses::generate(object_len, object_len, 1.25, false)?;
+        let arena = SlabArena::new(capacity_bytes);
+        let pool = arena.add_pool("objects", capacity_bytes, classes)?;
+        let mut allocator = Self::new(capacity_bytes, max_thread_count, object_len);
+        allocator.slabs = Some(FixedSlabBacking { arena, pool });
+        Ok(allocator)
     }
 
     pub fn pmem(
@@ -1426,11 +1525,13 @@ impl PoolBasedMemoryAllocatorBase {
     }
 
     pub fn allocated_chunk_count(&self) -> usize {
-        if self.num_occupied_bytes == 0 {
-            0
-        } else {
-            self.num_occupied_bytes.div_ceil(self.chunk_size)
-        }
+        self.occupied_bytes().div_ceil(self.chunk_size)
+    }
+
+    fn occupied_bytes(&self) -> usize {
+        self.slabs.as_ref().map_or(self.num_occupied_bytes, |slabs| {
+            slabs.arena.pool_usage(slabs.pool).expect("fixed slab pool").1 * SlabSizeClasses::SLAB_BYTES
+        })
     }
 
     fn ensure_chunk_capacity_for_one_object(&mut self) -> Result<(), CacheError> {
@@ -1448,17 +1549,19 @@ impl PoolBasedMemoryAllocatorBase {
 
     pub fn write(&mut self, ptr: AllocatorAddress, data: &[u8]) -> Result<(), CacheError> {
         let object = self.live.get_mut(&ptr).ok_or(CacheError::NotFound)?;
-        if data.len() > object.data.len() {
+        let storage = object.data.as_mut_slice();
+        if data.len() > storage.len() {
             return Err(CacheError::CapacityExceeded);
         }
-        object.data[..data.len()].copy_from_slice(data);
+        storage[..data.len()].copy_from_slice(data);
         object.requested_len = data.len();
         Ok(())
     }
 
     pub fn read(&self, ptr: AllocatorAddress) -> Result<&[u8], CacheError> {
         let object = self.live.get(&ptr).ok_or(CacheError::NotFound)?;
-        Ok(&object.data[..object.requested_len.min(object.data.len())])
+        let storage = object.data.as_slice();
+        Ok(&storage[..object.requested_len.min(storage.len())])
     }
 
     pub fn sealed(&self, ptr: AllocatorAddress) -> bool {
@@ -1529,10 +1632,19 @@ impl CacheAllocatorApi for PoolBasedMemoryAllocatorBase {
         if len == 0 || len >= self.object_len {
             return Err(CacheError::CapacityExceeded);
         }
+        let data = if let Some(slabs) = &self.slabs {
+            let mut data = PoolObjectStorage::Slab(slabs.arena.allocate(slabs.pool, self.object_len, &[])?);
+            data.as_mut_slice().fill(0);
+            data
+        } else {
+            if self.free_list.is_empty() {
+                self.ensure_chunk_capacity_for_one_object()?;
+            }
+            PoolObjectStorage::Heap(vec![0; self.object_len])
+        };
         let ptr = if let Some(ptr) = self.free_list.pop() {
             ptr
         } else {
-            self.ensure_chunk_capacity_for_one_object()?;
             let ptr = self.next_ptr;
             self.next_ptr = self.next_ptr.saturating_add(1).max(1 << 44);
             ptr
@@ -1540,7 +1652,7 @@ impl CacheAllocatorApi for PoolBasedMemoryAllocatorBase {
         self.live.insert(
             ptr,
             PoolObject {
-                data: vec![0; self.object_len],
+                data,
                 requested_len: len,
                 sealed: false,
                 crc32: None,
@@ -1574,7 +1686,7 @@ impl CacheAllocatorApi for PoolBasedMemoryAllocatorBase {
         crc32: u32,
     ) -> Result<(), CacheError> {
         let object = self.live.get_mut(&ptr).ok_or(CacheError::NotFound)?;
-        if len > object.data.len() {
+        if len > object.data.as_slice().len() {
             return Err(CacheError::CapacityExceeded);
         }
         object.requested_len = len;
@@ -1587,7 +1699,7 @@ impl CacheAllocatorApi for PoolBasedMemoryAllocatorBase {
         Ok(AllocatorStats {
             num_allocated_bytes: self.num_allocated_objects.saturating_mul(self.object_len),
             num_freed_bytes: self.free_list.len().saturating_mul(self.object_len),
-            num_occupied_bytes: self.num_occupied_bytes,
+            num_occupied_bytes: self.occupied_bytes(),
         })
     }
 
@@ -1604,6 +1716,30 @@ impl MemStorageAllocatorApi for PoolBasedMemoryAllocatorBase {
     fn read_region(&self, ptr: AllocatorAddress) -> Result<&[u8], CacheError> {
         self.read(ptr)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn slab_backed_pool_allocator_preserves_storage_api_and_independent_clones() {
+    let slab = SlabSizeClasses::SLAB_BYTES;
+    let mut allocator = PoolBasedMemoryAllocatorBase::with_slab_backing(slab, 1, slab / 2).unwrap();
+    let first = allocator.allocate(4).unwrap();
+    let second = allocator.allocate(4).unwrap();
+    assert!(matches!(allocator.allocate(4), Err(CacheError::CapacityExceeded)));
+    assert_eq!(allocator.allocated_chunk_count(), 1);
+    allocator.write_region(first, b"data").unwrap();
+    allocator.seal_with_crc(first, 4, 17).unwrap();
+    let mut clone = allocator.clone();
+    clone.write_region(first, b"copy").unwrap();
+    assert_eq!(clone.read_region(first).unwrap(), b"copy");
+    assert_eq!(allocator.read_region(first).unwrap(), b"data");
+    assert_eq!(allocator.crc32(first), Some(17));
+    allocator.free(first, 4).unwrap();
+    let recycled = allocator.allocate(4).unwrap();
+    assert_eq!(recycled, first);
+    assert_eq!(allocator.read_region(recycled).unwrap(), &[0; 4]);
+    assert!(allocator.contains(second));
+    assert_eq!(allocator.stats().unwrap().num_occupied_bytes, slab);
 }
 
 pub type CacheAllocator = SimpleLogBasedMemoryAllocator;

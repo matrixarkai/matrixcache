@@ -24,9 +24,9 @@ struct SlabPoolState {
 struct AllocationSlab {
     pool: usize,
     slot_bytes: usize,
-    bytes: Arc<RwLock<Box<[u8]>>>,
+    unallocated: bytes::BytesMut,
     next_slot: usize,
-    free: Vec<usize>,
+    free: Vec<(usize, bytes::BytesMut)>,
 }
 
 impl AllocationSlab {
@@ -35,10 +35,29 @@ impl AllocationSlab {
     }
 
     fn reset(&mut self, pool: usize, slot_bytes: usize) {
+        debug_assert!(self.is_empty());
+        if !self.free.is_empty() {
+            let mut free = std::mem::take(&mut self.free);
+            free.sort_unstable_by_key(|(index, _)| *index);
+            let mut released = free.into_iter().map(|(_, bytes)| bytes);
+            let mut whole = released.next().expect("nonempty free list");
+            for slot in released {
+                assert!(
+                    whole.try_unsplit(slot).is_ok(),
+                    "slab slots must be adjacent"
+                );
+            }
+            assert!(
+                whole
+                    .try_unsplit(std::mem::take(&mut self.unallocated))
+                    .is_ok(),
+                "slab tail must follow its slots"
+            );
+            self.unallocated = whole;
+        }
         self.pool = pool;
         self.slot_bytes = slot_bytes;
         self.next_slot = 0;
-        self.free.clear();
     }
 }
 
@@ -50,8 +69,7 @@ struct SlabSlot {
     state: Arc<Mutex<SlabArenaState>>,
     slab: usize,
     slot: usize,
-    bytes: Arc<RwLock<Box<[u8]>>>,
-    start: usize,
+    bytes: bytes::BytesMut,
     slot_bytes: usize,
     payload_bytes: usize,
 }
@@ -62,9 +80,22 @@ impl SlabAllocation {
     }
 
     pub fn copy_payload(&self) -> Vec<u8> {
-        let slot = &self.0;
-        let bytes = slot.bytes.read().expect("slab payload lock poisoned");
-        bytes[slot.start..slot.start + slot.payload_bytes].to_vec()
+        self.as_slice().to_vec()
+    }
+
+    /// Borrow the immutable payload while this handle keeps the slot live.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0.bytes[..self.0.payload_bytes]
+    }
+
+    fn exclusive_slot(&mut self) -> &mut [u8] {
+        &mut Arc::get_mut(&mut self.0)
+            .expect("allocator owns its slot exclusively")
+            .bytes
+    }
+
+    fn slot_storage(&self) -> &[u8] {
+        &self.0.bytes
     }
 
     /// Copy the payload into caller-owned memory without allocating a buffer.
@@ -73,8 +104,7 @@ impl SlabAllocation {
         let destination = output
             .get_mut(..slot.payload_bytes)
             .ok_or(CacheError::CapacityExceeded)?;
-        let bytes = slot.bytes.read().expect("slab payload lock poisoned");
-        destination.copy_from_slice(&bytes[slot.start..slot.start + slot.payload_bytes]);
+        destination.copy_from_slice(self.as_slice());
         Ok(slot.payload_bytes)
     }
 }
@@ -82,7 +112,8 @@ impl SlabAllocation {
 impl Drop for SlabSlot {
     fn drop(&mut self) {
         let mut state = self.state.lock().expect("slab arena lock poisoned");
-        state.slabs[self.slab].free.push(self.slot);
+        let bytes = std::mem::take(&mut self.bytes);
+        state.slabs[self.slab].free.push((self.slot, bytes));
     }
 }
 
@@ -206,27 +237,21 @@ impl SlabArena {
             slab_id
         };
         let slab = &mut state.slabs[slab_id];
-        let slot = slab.free.pop().unwrap_or_else(|| {
+        let (slot, mut bytes) = slab.free.pop().unwrap_or_else(|| {
             let slot = slab.next_slot;
             slab.next_slot += 1;
-            slot
+            (slot, slab.unallocated.split_to(slot_bytes))
         });
+        drop(state);
+        bytes[..payload.len()].copy_from_slice(payload);
         let allocation = SlabSlot {
             state: Arc::clone(&self.state),
             slab: slab_id,
             slot,
-            bytes: Arc::clone(&slab.bytes),
-            start: slot * slot_bytes,
+            bytes,
             slot_bytes,
             payload_bytes: payload.len(),
         };
-        drop(state);
-        allocation
-            .bytes
-            .write()
-            .expect("slab payload lock poisoned")
-            [allocation.start..allocation.start + payload.len()]
-            .copy_from_slice(payload);
         Ok(SlabAllocation(Arc::new(allocation)))
     }
 }
@@ -239,11 +264,14 @@ impl SlabArenaState {
                 .try_reserve_exact(SlabSizeClasses::SLAB_BYTES)
                 .map_err(|_| CacheError::CapacityExceeded)?;
             bytes.resize(SlabSizeClasses::SLAB_BYTES, 0);
+            let unallocated = bytes::Bytes::from(bytes)
+                .try_into_mut()
+                .expect("new slab backing is uniquely owned");
             let slab = self.slabs.len();
             self.slabs.push(AllocationSlab {
                 pool,
                 slot_bytes,
-                bytes: Arc::new(RwLock::new(bytes.into_boxed_slice())),
+                unallocated,
                 next_slot: 0,
                 free: Vec::new(),
             });
@@ -263,6 +291,28 @@ impl SlabArenaState {
         slab.reset(pool, slot_bytes);
         Ok(slab_id)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_reassembles_owned_slots_without_reallocating_the_slab() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let pool = arena.add_pool("borrowed", bytes, classes).unwrap();
+    let first = arena.allocate(pool, 72, b"first").unwrap();
+    let origin = first.as_slice().as_ptr();
+    let held = first.clone();
+    let payload = held.as_slice();
+    let second = arena.allocate(pool, 72, payload).unwrap();
+    drop(first);
+    assert_eq!(payload, b"first");
+    assert_eq!(second.as_slice(), b"first");
+    drop(held);
+    drop(second);
+    let whole = arena.allocate(pool, bytes, b"whole").unwrap();
+    assert_eq!(whole.as_slice().as_ptr(), origin);
+    assert_eq!(whole.as_slice(), b"whole");
 }
 
 #[cfg(test)]
