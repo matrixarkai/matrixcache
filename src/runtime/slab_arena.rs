@@ -23,7 +23,7 @@ struct SlabPoolState {
 struct AllocationSlab {
     pool: usize,
     slot_bytes: usize,
-    bytes: Box<[u8]>,
+    bytes: Arc<RwLock<Box<[u8]>>>,
     next_slot: usize,
     free: Vec<usize>,
 }
@@ -49,16 +49,16 @@ struct SlabSlot {
     state: Arc<Mutex<SlabArenaState>>,
     slab: usize,
     slot: usize,
+    bytes: Arc<RwLock<Box<[u8]>>>,
+    start: usize,
     payload_bytes: usize,
 }
 
 impl SlabAllocation {
     pub fn copy_payload(&self) -> Vec<u8> {
         let slot = &self.0;
-        let state = slot.state.lock().expect("slab arena lock poisoned");
-        let slab = &state.slabs[slot.slab];
-        let start = slot.slot * slab.slot_bytes;
-        slab.bytes[start..start + slot.payload_bytes].to_vec()
+        let bytes = slot.bytes.read().expect("slab payload lock poisoned");
+        bytes[slot.start..slot.start + slot.payload_bytes].to_vec()
     }
 }
 
@@ -174,14 +174,22 @@ impl SlabArena {
             slab.next_slot += 1;
             slot
         });
-        let start = slot * slot_bytes;
-        slab.bytes[start..start + payload.len()].copy_from_slice(payload);
-        Ok(SlabAllocation(Arc::new(SlabSlot {
+        let allocation = SlabSlot {
             state: Arc::clone(&self.state),
             slab: slab_id,
             slot,
+            bytes: Arc::clone(&slab.bytes),
+            start: slot * slot_bytes,
             payload_bytes: payload.len(),
-        })))
+        };
+        drop(state);
+        allocation
+            .bytes
+            .write()
+            .expect("slab payload lock poisoned")
+            [allocation.start..allocation.start + payload.len()]
+            .copy_from_slice(payload);
+        Ok(SlabAllocation(Arc::new(allocation)))
     }
 }
 
@@ -197,7 +205,7 @@ impl SlabArenaState {
             self.slabs.push(AllocationSlab {
                 pool,
                 slot_bytes,
-                bytes: bytes.into_boxed_slice(),
+                bytes: Arc::new(RwLock::new(bytes.into_boxed_slice())),
                 next_slot: 0,
                 free: Vec::new(),
             });
