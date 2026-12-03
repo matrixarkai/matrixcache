@@ -92,6 +92,12 @@ impl SlabAllocation {
         &self.0.allocation.bytes[..self.0.payload_bytes]
     }
 
+    /// Transfer the allocation to a shareable byte buffer without copying its payload.
+    /// The slot returns to the arena when the final buffer or slice is dropped.
+    pub fn into_bytes(self) -> bytes::Bytes {
+        bytes::Bytes::from_owner(self)
+    }
+
     /// Copy the payload into caller-owned memory without allocating a buffer.
     pub fn copy_payload_into(&self, output: &mut [u8]) -> Result<usize, CacheError> {
         let slot = &self.0;
@@ -100,6 +106,12 @@ impl SlabAllocation {
             .ok_or(CacheError::CapacityExceeded)?;
         destination.copy_from_slice(self.as_slice());
         Ok(slot.payload_bytes)
+    }
+}
+
+impl AsRef<[u8]> for SlabAllocation {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -312,6 +324,31 @@ impl SlabArenaState {
         slab.reset(pool, slot_bytes);
         Ok(slab_id)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn slab_arena_shared_byte_slice_keeps_its_slot_until_final_release() {
+    let bytes = SlabSizeClasses::SLAB_BYTES;
+    let classes = SlabSizeClasses::generate(72, bytes, 1.25, false).unwrap();
+    let arena = SlabArena::new(bytes);
+    let donor = arena.add_pool("donor", bytes, classes.clone()).unwrap();
+    let receiver = arena.add_pool("receiver", 0, classes).unwrap();
+    let allocation = arena.allocate(donor, bytes, b"payload").unwrap();
+    let pointer = allocation.as_slice().as_ptr();
+    let buffer = allocation.into_bytes();
+    assert_eq!(buffer.as_ptr(), pointer);
+    let tail = buffer.slice(1..);
+    drop(buffer);
+    assert!(arena.transfer(donor, receiver, bytes).unwrap());
+    assert!(matches!(
+        arena.allocate(receiver, bytes, b"blocked"),
+        Err(CacheError::CapacityExceeded)
+    ));
+    assert_eq!(tail.as_ref(), b"ayload");
+    drop(tail);
+    let reassigned = arena.allocate(receiver, bytes, b"available").unwrap();
+    assert_eq!(reassigned.as_slice().as_ptr(), pointer);
 }
 
 #[cfg(test)]

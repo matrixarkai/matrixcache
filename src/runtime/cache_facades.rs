@@ -379,7 +379,7 @@ impl CacheInstance {
         if buffer.key().is_empty() {
             return Err(CacheError::NotFound);
         }
-        self.put_owned_buffer(buffer.key(), Arc::clone(&buffer.value))
+        self.put_owned_buffer(buffer.key(), buffer.shared_heap_value())
     }
 
     pub fn async_put(&self, key: &str, value: Vec<u8>, _src: &str) -> Result<(), CacheError> {
