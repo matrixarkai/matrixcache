@@ -1964,6 +1964,7 @@ struct CacheInner {
     pin_registry: Arc<CachePinRegistry>,
     memory_order: CacheKeyOrder,
     memory_two_queue: Option<ReplacementTwoQueue>,
+    memory_tiny_lfu: Option<ReplacementTinyLfu>,
     pmem_order: CacheKeyOrder,
     async_writeback_queue: VecDeque<CacheWritebackJob>,
     /// Key to the sequence number of its queued job.
@@ -3744,6 +3745,7 @@ impl MultiLayerCache {
                 cold_eviction_share_pct: COLD_EVICTION_SHARE_PCT_DEFAULT,
                 memory_order: CacheKeyOrder::new(),
                 memory_two_queue: None,
+                memory_tiny_lfu: None,
                 pmem_order: CacheKeyOrder::new(),
                 async_writeback_queue: VecDeque::new(),
                 async_writeback_positions: AHashMap::new(),
@@ -4420,6 +4422,7 @@ impl MultiLayerCache {
         match tier {
             CacheTier::Memory => {
                 inner.memory_two_queue = None;
+                inner.memory_tiny_lfu = None;
                 inner.memory_replacement_policy = policy;
             }
             CacheTier::Pmem => inner.pmem_replacement_policy = policy,
@@ -4446,6 +4449,31 @@ impl MultiLayerCache {
             }
         }
         inner.memory_two_queue = Some(policy);
+        inner.memory_tiny_lfu = None;
+        Ok(())
+    }
+
+    /// Select a TinyLFU admission window for the DRAM tier.
+    ///
+    /// Records each DRAM read and uses the Tiny/Main comparison in place of
+    /// the separate DRAM frequency gate while the policy is selected.
+    pub fn set_memory_tiny_lfu_policy(
+        &self,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+    ) -> Result<(), CacheError> {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        let estimated_entries = inner.memory_capacity_bytes / inner.expected_entry_bytes.max(1);
+        let entries = inner.memory.len().max(estimated_entries);
+        let mut policy = ReplacementTinyLfu::new(entries, tiny_percent, newcomer_wins_on_tie)
+            .ok_or_else(|| CacheError::InvalidConfig("TinyLFU window must be 1–50 percent".into()))?;
+        for key in inner.memory_order.iter_access() {
+            if let Some(shared) = inner.memory_order.shared_handle(key) {
+                policy.insert_new_shared(shared);
+            }
+        }
+        inner.memory_two_queue = None;
+        inner.memory_tiny_lfu = Some(policy);
         Ok(())
     }
 
@@ -4461,6 +4489,7 @@ impl MultiLayerCache {
         match tier {
             CacheTier::Memory => {
                 inner.memory_two_queue = None;
+                inner.memory_tiny_lfu = None;
                 inner.memory_replacement_policy = policy;
             }
             CacheTier::Pmem => inner.pmem_replacement_policy = policy,
@@ -13193,6 +13222,18 @@ impl ShardedMultiLayerCache {
         Ok(())
     }
 
+    /// Select a TinyLFU admission window on every DRAM shard.
+    pub fn set_memory_tiny_lfu_policy(
+        &self,
+        tiny_percent: usize,
+        newcomer_wins_on_tie: bool,
+    ) -> Result<(), CacheError> {
+        for shard in self.shards.iter() {
+            shard.set_memory_tiny_lfu_policy(tiny_percent, newcomer_wins_on_tie)?;
+        }
+        Ok(())
+    }
+
     /// Turns the admission filter on or off, on every shard.
     ///
     /// Each shard keeps its own frequency sketch, because each decides its own
@@ -13913,7 +13954,8 @@ impl CacheInner {
             order_bytes: memory_order_structure
                 + pmem_order_structure
                 + disk_order_structure
-                + self.memory_two_queue.as_ref().map_or(0, ReplacementTwoQueue::structure_bytes),
+                + self.memory_two_queue.as_ref().map_or(0, ReplacementTwoQueue::structure_bytes)
+                + self.memory_tiny_lfu.as_ref().map_or(0, ReplacementTinyLfu::structure_bytes),
             table_bytes,
             writeback_bytes,
             sketch_bytes,
@@ -16435,6 +16477,61 @@ mod refresh_ttl_tests {
         assert!(matches!(cache.remaining_ttl(&key), Err(CacheError::NotFound)));
         assert!(!cache.peek(&key));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_dram_matches_the_cachelib_scan_trace() {
+    for newcomer_wins in [false, true] {
+        let cache = MultiLayerCache::try_with_options(CacheOptions {
+            dram_capacity: 128 * 64,
+            pmem_capacity: 0,
+            ssd_capacity: 0,
+            ..CacheOptions::default()
+        })
+        .unwrap();
+        cache.set_expected_entry_bytes(64);
+        cache.set_admission_filter_enabled(true);
+        cache.set_memory_tiny_lfu_policy(20, newcomer_wins).unwrap();
+        let hot: Vec<_> = (0..128)
+            .map(|index| CacheKey::string(0, &format!("hot-{index}")))
+            .collect();
+        for key in &hot {
+            cache.put(key.clone(), vec![42; 64]).unwrap();
+        }
+        for _ in 0..8 {
+            for key in &hot {
+                assert!(cache.get(key).unwrap().is_some());
+            }
+        }
+        for index in 0..128 {
+            let key = CacheKey::string(0, &format!("scan-{index}"));
+            cache.put(key.clone(), vec![42; 64]).unwrap();
+            assert!(cache.peek(&key), "new key must enter the Tiny window");
+            if let Some(expected) = match index {
+                0 => Some(127),
+                25 | 127 => Some(103),
+                _ => None,
+            } {
+                assert_eq!(hot.iter().filter(|key| cache.peek(key)).count(), expected);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_lfu_sharded_switches_policy_on_every_dram_tier() {
+    let cache = ShardedMultiLayerCache::with_options(CacheOptions::new(16 << 20, 0, 0), 4);
+    assert!(cache.set_memory_tiny_lfu_policy(51, true).is_err());
+    assert!(cache.shards.iter().all(|shard| shard.inner.read().unwrap().memory_tiny_lfu.is_none()));
+    cache.set_memory_tiny_lfu_policy(20, true).unwrap();
+    assert!(cache.shards.iter().all(|shard| shard.inner.read().unwrap().memory_tiny_lfu.is_some()));
+    cache.set_memory_two_queue_policy(35, 30, Duration::ZERO).unwrap();
+    assert!(cache.shards.iter().all(|shard| {
+        let inner = shard.inner.read().unwrap();
+        inner.memory_tiny_lfu.is_none() && inner.memory_two_queue.is_some()
+    }));
 }
 
 #[cfg(test)]
