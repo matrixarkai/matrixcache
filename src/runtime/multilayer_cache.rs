@@ -1839,6 +1839,13 @@ struct ChainFillState {
     read: Mutex<Option<ChainSsdRead>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainPutMode {
+    Dram,
+    SpillNew,
+    SpillReplace,
+}
+
 enum ChainMutation<'a> {
     Edit(SlabChainEdit<'a>),
     Replace(SlabAllocationChain),
@@ -8992,14 +8999,23 @@ impl MultiLayerCache {
     /// Every slot counts toward the DRAM budget. Ordinary byte reads return the
     /// parent payload and owning byte views also retain the attached children.
     pub fn put_memory_chain(&self, key: CacheKey, chain: SlabAllocationChain) -> Result<bool, CacheError> {
-        self.put_memory_chain_with_deadline(key, chain, None, false)
+        self.put_memory_chain_with_deadline(key, chain, None, ChainPutMode::Dram)
     }
 
     /// Admit a new chain that can spill to SSD on DRAM eviction.
     /// Read spilled chains with `get_chain`. Remove the old key before
     /// changing between scalar and chain values.
     pub fn put_spillable_memory_chain(&self, key: CacheKey, chain: SlabAllocationChain) -> Result<bool, CacheError> {
-        self.put_memory_chain_with_deadline(key, chain, None, true)
+        self.put_memory_chain_with_deadline(key, chain, None, ChainPutMode::SpillNew)
+    }
+
+    /// Insert a spillable chain or replace the current value under its key,
+    /// including an SSD-only value. The new chain starts with the default TTL.
+    /// Returns false if the chain cannot fit in DRAM without evicting another key.
+    pub fn put_or_replace_spillable_memory_chain(
+        &self, key: CacheKey, chain: SlabAllocationChain,
+    ) -> Result<bool, CacheError> {
+        self.put_memory_chain_with_deadline(key, chain, None, ChainPutMode::SpillReplace)
     }
 
     /// Read a DRAM chain or reconstruct a spilled chain from SSD.
@@ -9163,13 +9179,14 @@ impl MultiLayerCache {
             (Arc::clone(arena), *pool)
         };
         let chain = arena.restore_chain_checkpoint(pool, records)?;
-        self.put_memory_chain_with_deadline(key, chain, Some(deadline), false)
+        self.put_memory_chain_with_deadline(key, chain, Some(deadline), ChainPutMode::Dram)
     }
 
     fn put_memory_chain_with_deadline(
-        &self, key: CacheKey, chain: SlabAllocationChain, deadline: Option<u64>, spill_to_ssd: bool,
+        &self, key: CacheKey, chain: SlabAllocationChain, deadline: Option<u64>, mode: ChainPutMode,
     ) -> Result<bool, CacheError> {
         let started = Instant::now();
+        let spill_to_ssd = mode != ChainPutMode::Dram;
         let mut inner = self.inner.write().expect("cache lock poisoned");
         if !inner.started {
             return Err(CacheError::Stopped);
@@ -9186,7 +9203,7 @@ impl MultiLayerCache {
         {
             return Err(CacheError::InvalidConfig("chain placement requires the configured DRAM slab pool and matching SSD mode".into()));
         }
-        if spill_to_ssd && (inner.memory.contains_key(&key) || inner.disk_index.contains_key(&key)
+        if mode == ChainPutMode::SpillNew && (inner.memory.contains_key(&key) || inner.disk_index.contains_key(&key)
             || inner.read_ssd_block(&key)?.is_some())
         {
             return Ok(false);
@@ -9194,6 +9211,22 @@ impl MultiLayerCache {
         let slot_bytes = chain.total_slot_bytes();
         if slot_bytes > inner.memory_capacity_bytes || !inner.retained_payload_admissible(&key, slot_bytes, None) {
             return Ok(false);
+        }
+        let mut replace_resident = false;
+        if mode == ChainPutMode::SpillReplace {
+            let previous = inner.memory.get(&key);
+            replace_resident = previous.is_some();
+            let previous_charge = previous.map_or(0, |resident| {
+                resident.value.len() + resident.value.slot_padding_bytes()
+            });
+            if inner.charged_memory_bytes().saturating_sub(previous_charge).saturating_add(slot_bytes)
+                > inner.memory_capacity_bytes
+            {
+                return Ok(false);
+            }
+            if inner.disk_index.contains_key(&key) || inner.read_ssd_block(&key)?.is_some() {
+                Self::discard_chain_ssd_copy(&mut inner, &key)?;
+            }
         }
         inner.stats.puts += 1;
         inner.record_metadata(
@@ -9203,7 +9236,12 @@ impl MultiLayerCache {
         let value = MemoryPayload::Slab(Box::new(SlabMemoryPayload::from_chain(
             Arc::new(chain), std::sync::OnceLock::new(), spill_to_ssd,
         )));
-        let admitted = inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key);
+        let admitted = if replace_resident {
+            Self::replace_chain_resident(&mut inner, &key, value);
+            true
+        } else {
+            inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key)
+        };
         if admitted && deadline.is_some() {
             if let Some(remaining) = remaining {
                 inner.set_entry_expiry(&key, remaining, CoarseClock::now_millis());
@@ -9293,23 +9331,31 @@ impl MultiLayerCache {
         let payload = MemoryPayload::Slab(Box::new(SlabMemoryPayload::from_chain(
             Arc::clone(&next), shared, spill_to_ssd,
         )));
-        let old_padding = resident.value.slot_padding_bytes();
-        let old_len = resident.value.len();
-        // Delete a clean SSD copy before publishing a new chain version.
         if inner.disk_index.contains_key(key) {
-            inner.delete_ssd_block(key)?;
-            inner.append_disk_manifest_delete(key)?;
-            if let Some(bytes) = inner.remove_disk_index(key) {
-                inner.ssd_bytes = inner.ssd_bytes.saturating_sub(bytes);
-                inner.stats.disk_bytes = inner.ssd_bytes;
-            }
-            inner.disk_order.remove(key);
+            Self::discard_chain_ssd_copy(&mut inner, key)?;
         }
-        inner.memory_bytes = inner.memory_bytes - old_len + payload.len();
-        inner.memory_slot_padding_bytes = inner.memory_slot_padding_bytes - old_padding + payload.slot_padding_bytes();
-        inner.note_ssd_probe_mutation(key);
-        inner.memory.get_mut(key).expect("resident validated").value = payload;
+        Self::replace_chain_resident(&mut inner, key, payload);
         Ok((next, detached))
+    }
+
+    fn discard_chain_ssd_copy(inner: &mut CacheInner, key: &CacheKey) -> Result<(), CacheError> {
+        inner.delete_ssd_block(key)?;
+        inner.append_disk_manifest_delete(key)?;
+        if let Some(bytes) = inner.remove_disk_index(key) {
+            inner.ssd_bytes = inner.ssd_bytes.saturating_sub(bytes);
+            inner.stats.disk_bytes = inner.ssd_bytes;
+        }
+        inner.disk_order.remove(key);
+        Ok(())
+    }
+
+    fn replace_chain_resident(inner: &mut CacheInner, key: &CacheKey, payload: MemoryPayload) {
+        let resident = inner.memory.get_mut(key).expect("resident validated");
+        inner.memory_bytes = inner.memory_bytes - resident.value.len() + payload.len();
+        inner.memory_slot_padding_bytes =
+            inner.memory_slot_padding_bytes - resident.value.slot_padding_bytes() + payload.slot_padding_bytes();
+        resident.value = payload;
+        inner.note_ssd_probe_mutation(key);
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
