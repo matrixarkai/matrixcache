@@ -197,6 +197,24 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
         key: &K,
         timeout: Duration,
     ) -> Result<Option<V>, CompactLockTimeout> {
+        self.read_with_promotion(key, timeout, false)
+    }
+
+    /// Reads a key and promotes it only if the promotion lock is immediately available.
+    ///
+    /// The initial read waits for its lock. An older hit remains in its current
+    /// position if another reader or writer prevents promotion.
+    pub fn get_with_opportunistic_promotion(&self, key: &K) -> Option<V> {
+        self.read_with_promotion(key, Duration::ZERO, true)
+            .expect("blocking bucket read")
+    }
+
+    fn read_with_promotion(
+        &self,
+        key: &K,
+        timeout: Duration,
+        opportunistic: bool,
+    ) -> Result<Option<V>, CompactLockTimeout> {
         let lock = self.bucket(key);
         let bucket = read_bucket(lock, timeout)?;
         let Some(index) = bucket.position(key) else {
@@ -205,7 +223,12 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
         let (_, value) = bucket.slots[index].expect("occupied slot");
         if index > ENTRIES / 4 {
             drop(bucket);
-            let Ok(mut bucket) = write_bucket(lock, timeout) else {
+            let writer = if opportunistic {
+                lock.try_write()
+            } else {
+                write_bucket(lock, timeout).ok()
+            };
+            let Some(mut bucket) = writer else {
                 return Ok(Some(value));
             };
             if let Some(current) = bucket
@@ -278,6 +301,24 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opportunistic_read_promotes_only_with_an_available_write_lock() {
+        for contended in [false, true] {
+            let cache = FixedCompactCache::new(NonZeroUsize::MIN);
+            for key in 1..=8 {
+                cache.set(key, key * 10);
+            }
+            let reader = contended.then(|| cache.bucket(&1).read());
+            assert_eq!(cache.get_with_opportunistic_promotion(&1), Some(10));
+            drop(reader);
+            let victim = if contended { 1 } else { 2 };
+            assert_eq!(
+                cache.set(9, 90),
+                FixedCompactSet::Evicted(victim, victim * 10)
+            );
+        }
+    }
 
     #[test]
     fn resize_round_trip_preserves_values_and_reports_shrink_eviction() {

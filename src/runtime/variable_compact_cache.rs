@@ -239,6 +239,28 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         output: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<usize>, VariableCompactError> {
+        self.read_with_promotion(key, output, timeout, false)
+    }
+
+    /// Copies a value and promotes it only if the promotion lock is immediately available.
+    ///
+    /// The initial read waits for its lock. An older hit remains in its current
+    /// position if another reader or writer prevents promotion.
+    pub fn get_into_with_opportunistic_promotion(
+        &self,
+        key: &K,
+        output: &mut [u8],
+    ) -> Result<Option<usize>, VariableCompactError> {
+        self.read_with_promotion(key, output, Duration::ZERO, true)
+    }
+
+    fn read_with_promotion(
+        &self,
+        key: &K,
+        output: &mut [u8],
+        timeout: Duration,
+        opportunistic: bool,
+    ) -> Result<Option<usize>, VariableCompactError> {
         let lock = self.bucket(key);
         let bucket = read_bucket(lock, timeout)?;
         let Some(index) = bucket.position(key) else {
@@ -247,7 +269,12 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         let size = bucket.copy_out(index, Some(output))?;
         if index > 1 {
             drop(bucket);
-            let Ok(mut bucket) = write_bucket(lock, timeout) else {
+            let writer = if opportunistic {
+                lock.try_write()
+            } else {
+                write_bucket(lock, timeout).ok()
+            };
+            let Some(mut bucket) = writer else {
                 return Ok(Some(size));
             };
             if let Some(current) = bucket.position(key).filter(|&current| current > 1) {
@@ -329,6 +356,27 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opportunistic_copy_preserves_data_and_skips_a_contended_promotion() {
+        for contended in [false, true] {
+            let cache = VariableCompactCache::new(NonZeroUsize::MIN, NonZeroU8::new(64).unwrap());
+            for key in 1..=4u32 {
+                cache.set(key, &[key as u8; 8]).unwrap();
+            }
+            let reader = contended.then(|| cache.bucket(&1).read());
+            let mut output = [0; 8];
+            assert_eq!(
+                cache.get_into_with_opportunistic_promotion(&1, &mut output),
+                Ok(Some(8))
+            );
+            assert_eq!(output, [1; 8]);
+            drop(reader);
+            assert_eq!(cache.set(5, &[5; 8]).unwrap().evicted, 1);
+            let victim = if contended { 1 } else { 2 };
+            assert_eq!(cache.peek_into(&victim, &mut output), Ok(None));
+        }
+    }
 
     #[test]
     fn resize_keeps_exact_payloads_and_reports_byte_pressure() {
