@@ -186,6 +186,25 @@ fn ssd_refill_into_spare_memory_preserves_pending_probes() {
 }
 
 #[test]
+fn ssd_refill_can_require_a_second_hit() {
+    let (_dir, cache) = cache();
+    cache.set_ssd_promotion_min_hits(2);
+    let key = CacheKey::string(0, "reuse");
+    let mut inner = cache.inner.write().unwrap();
+    let (value, _) = capture(&mut inner, &key);
+    let value = PointSsdValue::Shared(value);
+    let epoch = inner.ssd_batch_probe_epoch(&[&key]);
+
+    inner.record_hit(&key, b"old".len());
+    assert!(cache.refill_ssd_view_or_defer(&mut inner, &key, &value, epoch));
+    assert!(!inner.memory.contains_key(&key));
+
+    inner.record_hit(&key, b"old".len());
+    assert!(cache.refill_ssd_view_or_defer(&mut inner, &key, &value, epoch));
+    assert_eq!(inner.memory[&key].value.as_ref(), b"old");
+}
+
+#[test]
 fn owned_ssd_refill_copies_into_slab_only_for_current_probe() {
     let (_dir, cache) = cache();
     let capacity = SlabSizeClasses::SLAB_BYTES;

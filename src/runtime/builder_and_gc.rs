@@ -3449,6 +3449,12 @@ impl CacheInner {
             && (self.memory_capacity_bytes > 0 || self.pmem_capacity_bytes > 0)
     }
 
+    fn ssd_refill_eligible(&self, key: &CacheKey) -> bool {
+        self.ssd_refill_enabled()
+            && (self.ssd_promotion_min_hits == 1
+                || self.metadata_of(key).is_some_and(|meta| meta.hits() >= u64::from(self.ssd_promotion_min_hits)))
+    }
+
     fn refill_ssd_probe(&mut self, key: &CacheKey, value: Arc<[u8]>, current: bool) -> bool {
         self.refill_ssd_probe_value(key, IncomingCacheValue::Shared(value), current)
     }
@@ -3459,7 +3465,7 @@ impl CacheInner {
         value: IncomingCacheValue,
         current: bool,
     ) -> bool {
-        if !self.ssd_refill_enabled()
+        if !self.ssd_refill_eligible(key)
             || !current
             || !self.started
             || self.memory.contains_key(key)
