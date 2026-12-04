@@ -124,7 +124,7 @@ pub struct SlabAllocationChain {
     arena: SlabArena,
     pool: usize,
     parent: SlabAllocation,
-    children: Vec<SlabAllocation>,
+    children: smallvec::SmallVec<[SlabAllocation; 4]>,
 }
 
 /// An unattached child allocated for a particular slab chain.
@@ -497,7 +497,7 @@ impl SlabArena {
             arena: SlabArena { state: Arc::clone(&self.state) },
             pool,
             parent,
-            children: Vec::new(),
+            children: smallvec::SmallVec::new(),
         })
     }
 }
@@ -775,7 +775,7 @@ fn slab_chain_retains_order_and_detached_slots() {
     let classes = SlabSizeClasses::from_sizes([72]).unwrap();
     let pool = arena.add_pool("chains", capacity, classes).unwrap();
     let mut chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
-    for marker in 1..=3 {
+    for marker in 1..=5 {
         let child = chain.allocate_child(64 + usize::from(marker), &[marker]).unwrap();
         chain.push(child).unwrap();
     }
@@ -783,20 +783,20 @@ fn slab_chain_retains_order_and_detached_slots() {
         chain.children().map(|child| child.as_slice()[0]).collect::<Vec<_>>()
     };
     assert_eq!(chain.parent().as_slice(), b"parent");
-    assert_eq!(contents(&chain), [3, 2, 1]);
-    assert_eq!(chain.total_slot_bytes(), 4 * 72);
+    assert_eq!(contents(&chain), [5, 4, 3, 2, 1]);
+    assert_eq!(chain.total_slot_bytes(), 6 * 72);
     let replacement = chain.allocate_child(72, &[9]).unwrap();
     let displaced = chain.replace(1, replacement).unwrap().into_allocation();
-    assert_eq!(displaced.as_slice(), &[2]);
-    assert_eq!(contents(&chain), [3, 9, 1]);
+    assert_eq!(displaced.as_slice(), &[4]);
+    assert_eq!(contents(&chain), [5, 9, 3, 2, 1]);
     drop(displaced);
 
     let pointer = chain.children().next().unwrap().as_slice().as_ptr();
     let detached = chain.pop().unwrap().into_allocation().into_bytes();
     assert_eq!(detached.as_ptr(), pointer);
-    assert_eq!(contents(&chain), [9, 1]);
+    assert_eq!(contents(&chain), [9, 3, 2, 1]);
     drop(chain);
-    assert_eq!(&detached[..], &[3]);
+    assert_eq!(&detached[..], &[5]);
     assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 1);
     drop(detached);
     assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 0);
