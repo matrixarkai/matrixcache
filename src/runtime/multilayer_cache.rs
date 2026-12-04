@@ -2160,6 +2160,7 @@ struct CacheInner {
     tiering_policy: CacheTieringPolicy,
     pmem_promotion_enabled: bool,
     ssd_promotion_enabled: bool,
+    ssd_promotion_min_hits: u32,
     block_options: CacheBlockOptions,
     /// Keyed on a shared handle, not on the key itself.
     ///
@@ -4015,6 +4016,7 @@ impl MultiLayerCache {
                 tiering_policy,
                 pmem_promotion_enabled: true,
                 ssd_promotion_enabled: true,
+                ssd_promotion_min_hits: 1,
                 block_options,
                 memory: AHashMap::new(),
                 memory_slab_pool: None,
@@ -5228,6 +5230,13 @@ impl MultiLayerCache {
         let mut inner = self.inner.write().expect("cache lock poisoned");
         inner.pmem_promotion_enabled = pmem;
         inner.ssd_promotion_enabled = ssd;
+    }
+
+    /// Require this many recorded hits before refilling from SSD.
+    /// A value of one preserves first-hit promotion.
+    pub fn set_ssd_promotion_min_hits(&self, min_hits: u32) {
+        self.inner.write().expect("cache lock poisoned").ssd_promotion_min_hits =
+            min_hits.clamp(1, HITS_CEILING);
     }
 
     pub fn eviction_handler_enabled(&self) -> bool {
@@ -9501,7 +9510,7 @@ impl MultiLayerCache {
         value: Arc<[u8]>,
         probe_epoch: u64,
     ) -> bool {
-        if !inner.ssd_refill_enabled() {
+        if !inner.ssd_refill_eligible(key) {
             return true;
         }
         let current = inner.ssd_probe_is_current_for(key, probe_epoch);
@@ -14452,7 +14461,7 @@ impl CacheInner {
         //   `lru_refresh_floor_millis`,
         //   `lru_refresh_ratio`, `lru_refresh_effective_millis`,
         //   `next_reconfigure_millis`, `eviction_handler_enabled`,
-        //   `pmem_promotion_enabled`, `ssd_promotion_enabled`,
+        //   `pmem_promotion_enabled`, `ssd_promotion_enabled`, `ssd_promotion_min_hits`,
         //   `ssd_instance_only`, `legacy_block_files_possible`, `cold_eviction_share_pct`,
         //   `admission_filter_enabled`, `expected_entry_bytes`,
         //   `sketch_sized_from_what_is_resident`,
