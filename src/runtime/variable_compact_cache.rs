@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::compact_cache::{read_bucket, write_bucket};
-use crate::{CompactLockTimeout, CompactPurge};
+use crate::{CompactLockTimeout, CompactPurge, CompactResize};
 use ahash::RandomState;
 use parking_lot::RwLock;
 use std::hash::Hash;
@@ -118,6 +118,45 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
             hash: RandomState::new(),
             max_value_size: max_value_size.get(),
         }
+    }
+
+    /// Rehashes into a new number of buckets, with exclusive access to the cache.
+    ///
+    /// Each old bucket is replayed oldest first. A destination bucket can evict
+    /// its tail until a migrated value fits. The maximum value size is preserved.
+    pub fn resize(&mut self, bucket_count: NonZeroUsize) -> CompactResize {
+        if bucket_count.get() == self.buckets.len() {
+            return CompactResize {
+                retained: self
+                    .buckets
+                    .iter_mut()
+                    .map(|bucket| bucket.get_mut().entries.len())
+                    .sum(),
+                evicted: 0,
+            };
+        }
+        let mut replacement = Self::new(
+            bucket_count,
+            NonZeroU8::new(self.max_value_size).expect("nonzero maximum value size"),
+        );
+        replacement.hash = self.hash.clone();
+        let old = std::mem::replace(self, replacement);
+        let mut outcome = CompactResize {
+            retained: 0,
+            evicted: 0,
+        };
+        for lock in old.buckets {
+            let bucket = lock.into_inner();
+            for entry in bucket.entries.iter().rev() {
+                let result = self
+                    .set(entry.key, bucket.payload(entry))
+                    .expect("unchanged value size limit");
+                outcome.retained += 1;
+                outcome.evicted += result.evicted;
+            }
+        }
+        outcome.retained -= outcome.evicted;
+        outcome
     }
 
     fn bucket(&self, key: &K) -> &RwLock<Bucket<K>> {
@@ -290,6 +329,55 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_keeps_exact_payloads_and_reports_byte_pressure() {
+        let mut cache = VariableCompactCache::new(NonZeroUsize::MIN, NonZeroU8::new(64).unwrap());
+        for key in 1..=4u32 {
+            cache.set(key, &[key as u8; 8]).unwrap();
+        }
+        assert_eq!(
+            cache.resize(NonZeroUsize::new(3).unwrap()),
+            CompactResize {
+                retained: 4,
+                evicted: 0
+            },
+        );
+        let mut output = [0; 8];
+        for key in 1..=4u32 {
+            assert_eq!(cache.peek_into(&key, &mut output), Ok(Some(8)));
+            assert_eq!(output, [key as u8; 8]);
+        }
+        let mut residents = 4;
+        for key in 5..120u32 {
+            residents += 1;
+            residents -= cache.set(key, &[key as u8; 8]).unwrap().evicted;
+        }
+        let result = cache.resize(NonZeroUsize::MIN);
+        assert_eq!(
+            result,
+            CompactResize {
+                retained: 4,
+                evicted: residents - 4
+            }
+        );
+        assert_eq!(
+            cache.resize(NonZeroUsize::MIN),
+            CompactResize {
+                retained: 4,
+                evicted: 0
+            }
+        );
+        assert_eq!(
+            cache.set(200, &[0; 65]),
+            Err(VariableCompactError::ValueTooLarge { size: 65, max: 64 }),
+        );
+        for key in 1..120u32 {
+            if cache.peek_into(&key, &mut output).unwrap().is_some() {
+                assert_eq!(output, [key as u8; 8]);
+            }
+        }
+    }
 
     #[test]
     fn timed_lock_failure_preserves_variable_payload_and_output() {
