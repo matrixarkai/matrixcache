@@ -116,6 +116,78 @@ pub struct SlabPoolStats {
 #[derive(Clone)]
 pub struct SlabAllocation(Arc<SlabSlot>);
 
+/// A parent and its attached slots from one slab pool.
+///
+/// Child views are newest-first. Borrowing a view prevents mutation until the
+/// view is released, and detached child handles retain their own slots.
+pub struct SlabAllocationChain {
+    arena: SlabArena,
+    pool: usize,
+    parent: SlabAllocation,
+    children: Vec<SlabAllocation>,
+}
+
+/// An unattached child allocated for a particular slab chain.
+pub struct SlabChainChild {
+    parent: std::sync::Weak<SlabSlot>,
+    allocation: SlabAllocation,
+}
+
+impl SlabChainChild {
+    pub fn into_allocation(self) -> SlabAllocation {
+        self.allocation
+    }
+}
+
+impl SlabAllocationChain {
+    pub fn parent(&self) -> &SlabAllocation {
+        &self.parent
+    }
+
+    pub fn allocate_child(&self, required_bytes: usize, payload: &[u8]) -> Result<SlabChainChild, CacheError> {
+        let allocation = self.arena.allocate(self.pool, required_bytes, payload)?;
+        Ok(self.detached_child(allocation))
+    }
+
+    pub fn push(&mut self, child: SlabChainChild) -> Result<(), CacheError> {
+        self.check_parent(&child)?;
+        self.children.push(child.allocation);
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<SlabChainChild> {
+        let allocation = self.children.pop()?;
+        Some(self.detached_child(allocation))
+    }
+
+    /// Replace the child at a newest-first position without changing the chain order.
+    pub fn replace(&mut self, position: usize, child: SlabChainChild) -> Result<SlabChainChild, CacheError> {
+        self.check_parent(&child)?;
+        let slot = self.children.iter_mut().rev().nth(position).ok_or(CacheError::NotFound)?;
+        let old = std::mem::replace(slot, child.allocation);
+        Ok(self.detached_child(old))
+    }
+
+    pub fn children(&self) -> impl ExactSizeIterator<Item = &SlabAllocation> + '_ {
+        self.children.iter().rev()
+    }
+
+    pub fn total_slot_bytes(&self) -> usize {
+        self.parent.slot_bytes() + self.children.iter().map(SlabAllocation::slot_bytes).sum::<usize>()
+    }
+
+    fn detached_child(&self, allocation: SlabAllocation) -> SlabChainChild {
+        SlabChainChild { parent: Arc::downgrade(&self.parent.0), allocation }
+    }
+
+    fn check_parent(&self, child: &SlabChainChild) -> Result<(), CacheError> {
+        if !std::ptr::eq(child.parent.as_ptr(), Arc::as_ptr(&self.parent.0)) {
+            return Err(CacheError::InvalidConfig("child belongs to a different slab chain".into()));
+        }
+        Ok(())
+    }
+}
+
 struct SlabSlot {
     state: Arc<Mutex<SlabArenaState>>,
     allocation: OwnedSlabSlot,
@@ -318,6 +390,19 @@ impl SlabArena {
             state: Arc::clone(&self.state),
             allocation,
         })))
+    }
+
+    /// Allocate the parent slot of a new chain.
+    pub fn allocate_chain(
+        &self, pool: usize, required_bytes: usize, payload: &[u8],
+    ) -> Result<SlabAllocationChain, CacheError> {
+        let parent = self.allocate(pool, required_bytes, payload)?;
+        Ok(SlabAllocationChain {
+            arena: SlabArena { state: Arc::clone(&self.state) },
+            pool,
+            parent,
+            children: Vec::new(),
+        })
     }
 }
 
@@ -584,6 +669,56 @@ impl SlabArenaState {
         released.reset(pool, slot_bytes);
         Ok(slab)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn slab_chain_retains_order_and_detached_slots() {
+    let capacity = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(capacity);
+    let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+    let pool = arena.add_pool("chains", capacity, classes).unwrap();
+    let mut chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
+    for marker in 1..=3 {
+        let child = chain.allocate_child(64 + usize::from(marker), &[marker]).unwrap();
+        chain.push(child).unwrap();
+    }
+    let contents = |chain: &SlabAllocationChain| {
+        chain.children().map(|child| child.as_slice()[0]).collect::<Vec<_>>()
+    };
+    assert_eq!(chain.parent().as_slice(), b"parent");
+    assert_eq!(contents(&chain), [3, 2, 1]);
+    assert_eq!(chain.total_slot_bytes(), 4 * 72);
+    let replacement = chain.allocate_child(72, &[9]).unwrap();
+    let displaced = chain.replace(1, replacement).unwrap().into_allocation();
+    assert_eq!(displaced.as_slice(), &[2]);
+    assert_eq!(contents(&chain), [3, 9, 1]);
+    drop(displaced);
+
+    let pointer = chain.children().next().unwrap().as_slice().as_ptr();
+    let detached = chain.pop().unwrap().into_allocation().into_bytes();
+    assert_eq!(detached.as_ptr(), pointer);
+    assert_eq!(contents(&chain), [9, 1]);
+    drop(chain);
+    assert_eq!(&detached[..], &[3]);
+    assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 1);
+    drop(detached);
+    assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn slab_chain_rejects_children_allocated_for_another_parent() {
+    let capacity = SlabSizeClasses::SLAB_BYTES;
+    let arena = SlabArena::new(capacity);
+    let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+    let pool = arena.add_pool("chains", capacity, classes).unwrap();
+    let mut first = arena.allocate_chain(pool, 64, b"first").unwrap();
+    let second = arena.allocate_chain(pool, 64, b"second").unwrap();
+    let child = second.allocate_child(64, b"child").unwrap();
+    assert!(matches!(first.push(child), Err(CacheError::InvalidConfig(_))));
+    assert!(first.pop().is_none());
+    assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 2);
 }
 
 #[cfg(test)]
