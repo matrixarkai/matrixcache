@@ -3340,6 +3340,13 @@ pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether a successful same-key put replaces the old block and a
+    /// failed put leaves the old block readable. Required for persistent TTL
+    /// refresh on an external SSD store.
+    fn supports_atomic_block_replacement(&self) -> bool {
+        false
+    }
+
     /// Transfer an immutable encoded block to an owning byte view when supported.
     /// Return `Ok(None)` to use the ordinary borrowed-read path, and
     /// `Err(CacheError::NotFound)` for an authoritative miss.
@@ -4495,8 +4502,14 @@ impl MultiLayerCache {
         let ttl_millis = ttl_duration_millis(ttl);
         let deadline = ssd_write_deadline(ttl_millis);
         if let Some(old_len) = inner.disk_index.get(key).copied() {
-            if matches!(inner.ssd_store, SsdTierStore::External { .. }) {
-                return Err(CacheError::UnsupportedTier(CacheTier::Ssd));
+            if let SsdTierStore::External { store, .. } = &inner.ssd_store {
+                // With file mirrors enabled, a failed external write could
+                // leave the new deadline in the compatibility copy.
+                if (!cfg!(feature = "rocksdb-ssd") && inner.mirrors_ssd_block_files())
+                    || !store.supports_atomic_block_replacement()
+                {
+                    return Err(CacheError::UnsupportedTier(CacheTier::Ssd));
+                }
             }
             let Some(block) = inner.read_ssd_block(key)? else {
                 return Ok(false);
