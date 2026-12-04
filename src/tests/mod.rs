@@ -15895,6 +15895,42 @@ mod tests {
     }
 
     #[test]
+    fn private_disabled_ssd_skips_removal_io_until_enabled() {
+        let cache = MultiLayerCache::with_options(CacheOptions::new(1024, 0, 0));
+        let keys = ["point", "batch", "expiry"].map(|name| CacheKey::string(0, name));
+        for key in &keys {
+            cache.put_memory_only(key.clone(), b"value".to_vec());
+        }
+        cache.remove(&keys[0]).unwrap();
+        cache.remove_batch(&keys[1..2]).unwrap();
+        {
+            let mut inner = cache.inner.write().unwrap();
+            inner.remove_expired_entry(&keys[2]);
+            assert!(!inner.has_ssd_delete_target());
+            assert!(!inner.disk_dir.join("cache_manifest.jsonl").exists());
+        }
+        assert!(keys.iter().all(|key| cache.get_memory_bytes(key).is_none()));
+        cache.set_capacity_for_tier(CacheTier::Ssd, 4096);
+        cache.set_capacity_for_tier(CacheTier::Ssd, 0);
+        assert!(cache.inner.read().unwrap().has_ssd_delete_target());
+    }
+
+    #[test]
+    fn zero_capacity_explicit_ssd_path_still_deletes_old_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shard-0")).unwrap();
+        let cache = MultiLayerCache::with_options(
+            CacheOptions::new(1024, 0, 0).with_ssd_paths([dir.path().to_path_buf()]),
+        );
+        let key = CacheKey::string(0, "old");
+        let path = cache.inner.read().unwrap().disk_path(&key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"stale").unwrap();
+        cache.remove(&key).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn keyed_slab_chain_survives_eviction_through_owning_parent_views() {
         let cache = MultiLayerCache::with_options(CacheOptions::new(144, 0, 0));
         cache.set_replacement_policy_for_tier(CacheTier::Memory, CacheReplacementPolicy::Lru);

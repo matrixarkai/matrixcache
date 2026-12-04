@@ -2151,6 +2151,7 @@ struct CacheInner {
     ssd_probe_global_epoch: u64,
     ssd_probe_mutations: [u64; 64],
     disk_dir: PathBuf,
+    private_ssd_path: bool,
     pmem_paths: Vec<PathBuf>,
     pmem_manifest_appends: AtomicU64,
     pmem_manifest_compact_after: AtomicU64,
@@ -3957,16 +3958,12 @@ impl MultiLayerCache {
             options.async_writeback_queue_capacity,
             options.async_writeback_queue_bytes,
         );
-        cache
-            .inner
-            .write()
-            .expect("cache lock poisoned")
-            .ssd_block_durability = options.ssd_block_durability;
-        cache
-            .inner
-            .write()
-            .expect("cache lock poisoned")
-            .pmem_block_durability = options.pmem_block_durability;
+        {
+            let mut inner = cache.inner.write().expect("cache lock poisoned");
+            inner.private_ssd_path = options.ssd_paths.is_empty();
+            inner.ssd_block_durability = options.ssd_block_durability;
+            inner.pmem_block_durability = options.pmem_block_durability;
+        }
         cache.configure_async_writeback_worker(
             options.async_writeback_jobs_per_round,
             Duration::from_millis(options.async_writeback_interval_millis.max(1)),
@@ -4038,6 +4035,7 @@ impl MultiLayerCache {
                 ssd_capacity_bytes: tiering_policy.ssd_capacity_bytes,
                 ssd_bytes: 0,
                 disk_dir,
+                private_ssd_path: false,
                 pmem_paths: Vec::new(),
                 pmem_manifest_appends: AtomicU64::new(0),
                 ssd_probe_epoch: 0,
@@ -14535,7 +14533,7 @@ impl CacheInner {
         // Owns no heap -- a number, a flag, an atomic or an enum:
         //   `started`, `auto_recover_on_start`, `ssd_recover_in_background`,
         //   `ssd_recovery_batch_size`, `ssd_block_durability`,
-        //   `pmem_block_durability`, `memory_capacity_bytes`, `memory_bytes`, `memory_slot_padding_bytes`,
+        //   `pmem_block_durability`, `memory_capacity_bytes`, `memory_bytes`, `memory_slot_padding_bytes`, `private_ssd_path`,
         //   `pmem_capacity_bytes`, `pmem_bytes`, `ssd_capacity_bytes`,
         //   `ssd_bytes`, `default_ttl_millis`, `ttl_in_use`,
         //   pin-registry atomics, `manifest_appends`,
