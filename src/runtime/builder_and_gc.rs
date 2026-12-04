@@ -890,6 +890,22 @@ enum SharedSsdBatch {
     Captured(std::vec::IntoIter<Option<SharedSsdProbe>>),
 }
 
+enum PointSsdBatch {
+    Shared(SharedSsdBatch),
+    Owned(std::vec::IntoIter<Option<bytes::Bytes>>),
+}
+
+impl Iterator for PointSsdBatch {
+    type Item = Option<PointSsdProbe>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Shared(values) => values.next().map(|value| value.map(PointSsdProbe::Shared)),
+            Self::Owned(values) => values.next().map(|value| value.map(PointSsdProbe::Owned)),
+        }
+    }
+}
+
 impl Iterator for SharedSsdBatch {
     type Item = Option<SharedSsdProbe>;
 
@@ -1223,6 +1239,42 @@ impl CacheInner {
     /// build the argument copied three `String`s per candidate for nothing.
     fn read_ssd_blocks(&self, keys: &[&CacheKey]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         self.read_ssd_blocks_with_cache_fill(keys, true)
+    }
+
+    fn read_point_ssd_batch(
+        &self,
+        keys: &[&CacheKey],
+        prefer_owned: bool,
+    ) -> Result<PointSsdBatch, CacheError> {
+        if prefer_owned && !self.ssd_refill_enabled() {
+            if let SsdTierStore::External { store, started: true, .. } = &self.ssd_store {
+                let (buffer, ranges) = Self::ssd_batch_store_key_ranges(keys);
+                let store_keys = ranges.iter().map(|range| &buffer[range.clone()])
+                    .collect::<SmallVec<[&str; INLINE_BATCH_KEYS]>>();
+                if let Some(mut blocks) = store.try_get_bytes_batch(&store_keys)? {
+                    if blocks.len() != keys.len() {
+                        return Err(CacheError::InvalidConfig("SSD store returned a mismatched owning batch length".into()));
+                    }
+                    for (key, block) in keys.iter().zip(blocks.iter_mut()) {
+                        if block.as_ref().is_some_and(|bytes| self.unindexed_timed_ssd_block(key, bytes)) {
+                            *block = None;
+                        }
+                        if block.is_none() && self.legacy_block_files_possible() {
+                            match fs::read(self.disk_path(key)) {
+                                Ok(legacy) if !self.unindexed_timed_ssd_block(key, &legacy) => {
+                                    *block = Some(bytes::Bytes::from(legacy));
+                                }
+                                Ok(_) => {}
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => return Err(CacheError::Io(error)),
+                            }
+                        }
+                    }
+                    return Ok(PointSsdBatch::Owned(blocks.into_iter()));
+                }
+            }
+        }
+        Ok(PointSsdBatch::Shared(self.read_shared_ssd_probes(keys)?))
     }
 
     fn read_shared_ssd_probes(&self, keys: &[&CacheKey]) -> Result<SharedSsdBatch, CacheError> {

@@ -68,6 +68,11 @@ fn empty_batch_results<T>(len: usize) -> Vec<Option<T>> {
 // Both public batch APIs use the same probe and refill paths. Value-only
 // callers keep their original Arc-sized result slots.
 trait SharedBatchValue: Clone {
+    const PREFER_OWNED_SSD: bool = false;
+    fn from_point_ssd(value: PointSsdValue) -> Self {
+        Self::from_hit(value.into_shared(), CacheReadTier::Ssd)
+    }
+
     fn from_hit(value: Arc<[u8]>, tier: CacheReadTier) -> Self;
     fn from_memory(value: &MemoryPayload) -> Self {
         Self::from_hit(Arc::clone(value.shared()), CacheReadTier::Memory)
@@ -107,6 +112,12 @@ impl SharedBatchValue for SharedCacheReadResult {
 
 impl SharedBatchValue for (bytes::Bytes, CacheReadTier) {
     const KEEP_REFILL_VALUES: bool = true;
+
+    const PREFER_OWNED_SSD: bool = true;
+
+    fn from_point_ssd(value: PointSsdValue) -> Self {
+        (value.into_bytes(), CacheReadTier::Ssd)
+    }
 
     fn from_hit(value: Arc<[u8]>, tier: CacheReadTier) -> Self {
         (bytes::Bytes::from_owner(value), tier)
@@ -3185,6 +3196,12 @@ pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Transfer an owning encoded block for every batch hit. Return
+    /// `Ok(None)` when unsupported, or one position per key with misses empty.
+    fn try_get_bytes_batch(&self, _keys: &[&str]) -> Result<Option<Vec<Option<bytes::Bytes>>>, CacheError> {
+        Ok(None)
+    }
+
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError>;
     /// Lend an exact-key hit to the visitor exactly once, then return its result.
     /// A miss returns `NotFound` without calling the visitor.
@@ -5647,7 +5664,7 @@ impl MultiLayerCache {
             let candidate_keys = keys
                 .iter()
                 .collect::<SmallVec<[&CacheKey; INLINE_BATCH_KEYS]>>();
-            let blocks = inner.read_shared_ssd_probes(&candidate_keys)?;
+            let blocks = inner.read_point_ssd_batch(&candidate_keys, T::PREFER_OWNED_SSD)?;
             let hit_epoch = CoarseClock::now_millis();
             inner.reconfigure_refresh_window(hit_epoch);
             (blocks, hit_epoch)
@@ -5661,7 +5678,7 @@ impl MultiLayerCache {
             };
             let (value, compressed) = block.decode()?;
             compressed_hits = compressed_hits.saturating_add(u64::from(compressed));
-            results[position] = Some(T::from_hit(value, CacheReadTier::Ssd));
+            results[position] = Some(T::from_point_ssd(value));
             disk_hits = disk_hits.saturating_add(1);
         }
         let misses = keys.len() as u64 - disk_hits;
@@ -6000,7 +6017,7 @@ impl MultiLayerCache {
         }
 
         if !ssd_candidates.is_empty() {
-            // Already a slice of references, which is what `read_shared_ssd_probes`
+            // Already a slice of references, which is what `read_point_ssd_batch`
             // takes, so the positions resolve straight into it.
             let candidate_keys = ssd_candidates
                 .iter()
@@ -6014,7 +6031,7 @@ impl MultiLayerCache {
             let (blocks, probe_epoch, refill_disabled) = {
                 let inner = self.inner.read().expect("cache lock poisoned");
                 (
-                    inner.read_shared_ssd_probes(&candidate_keys)?,
+                    inner.read_point_ssd_batch(&candidate_keys, T::PREFER_OWNED_SSD)?,
                     inner.ssd_batch_probe_epoch(&candidate_keys),
                     !inner.ssd_refill_enabled(),
                 )
@@ -6049,7 +6066,7 @@ impl MultiLayerCache {
                                 if !matches!(outcome, HitOutcome::Accounted) {
                                     deferred.push((unique_position, outcome, value.len()));
                                 }
-                                unique_values[unique_position] = Some(T::from_hit(value, CacheReadTier::Ssd));
+                                unique_values[unique_position] = Some(T::from_point_ssd(value));
                             }
                             None => {
                                 misses += 1;
@@ -6129,7 +6146,7 @@ impl MultiLayerCache {
                                 && !self.refill_ssd_probe_or_defer(
                                     &mut inner,
                                     key,
-                                    Arc::clone(&value),
+                                    value.share(),
                                     probe_epoch,
                                 )
                             {
@@ -6139,7 +6156,7 @@ impl MultiLayerCache {
                             inner.record_get_latency(started);
                             inner.record_read_through_latency(started);
                             inner.record_refill_latency(refill_started);
-                            unique_values[unique_position] = Some(T::from_hit(value, CacheReadTier::Ssd));
+                            unique_values[unique_position] = Some(T::from_point_ssd(value));
                             needs_eviction_drain = true;
                         }
                         None => {
@@ -17200,6 +17217,10 @@ mod external_ssd_batch_contract_tests {
     struct ShortBatchStore;
 
     impl SsdBlockStore for ShortBatchStore {
+        fn try_get_bytes_batch(&self, _: &[&str]) -> Result<Option<Vec<Option<bytes::Bytes>>>, CacheError> {
+            Ok(Some(Vec::new()))
+        }
+
         fn get(&self, _: &str) -> Result<Vec<u8>, CacheError> {
             Err(CacheError::NotFound)
         }
@@ -17235,5 +17256,18 @@ mod external_ssd_batch_contract_tests {
             store.get_unique_batch(&["expected"]),
             Err(CacheError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
         ));
+    }
+
+    #[test]
+    fn short_owning_batch_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CacheOptions::new(0, 0, 8 << 20).with_ssd_paths([dir.path().to_owned()]);
+        let cache = MultiLayerCache::try_with_ssd_store(options, Arc::new(ShortBatchStore)).unwrap();
+        let key = CacheKey::string(1, "expected");
+        let result = cache.get_bytes_batch_with_tier(&[key]);
+        assert!(
+            matches!(&result, Err(CacheError::InvalidConfig(message)) if message.contains("owning batch length")),
+            "{result:?}",
+        );
     }
 }
