@@ -8925,7 +8925,18 @@ impl MultiLayerCache {
     /// Read a DRAM chain or reconstruct a spilled chain from SSD.
     /// An SSD read returns a detached view and leaves the record on SSD.
     pub fn get_chain(&self, key: &CacheKey) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
-        let (block, arena, pool) = {
+        self.read_chain(key, false)
+    }
+
+    /// Read a chain, allowing a synchronous DRAM refill when SSD read
+    /// promotion is enabled and the hit threshold is met.
+    /// A refill retains the unmodified SSD copy.
+    pub fn get_chain_with_promotion(&self, key: &CacheKey) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
+        self.read_chain(key, true)
+    }
+
+    fn read_chain(&self, key: &CacheKey, promote: bool) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
+        let (block, arena, pool, epoch) = {
             let inner = self.inner.read().expect("cache lock poisoned");
             if !inner.started {
                 return Err(CacheError::Stopped);
@@ -8945,7 +8956,7 @@ impl MultiLayerCache {
             }
             let (arena, pool) = inner.memory_slab_pool.as_ref()
                 .ok_or_else(|| CacheError::InvalidConfig("chain reads require a DRAM slab pool".into()))?;
-            (block, Arc::clone(arena), *pool)
+            (block, Arc::clone(arena), *pool, inner.ssd_probe_epoch)
         };
         let header = cache_block_header_len(&block)?;
         let payload = &block[header..];
@@ -8960,7 +8971,33 @@ impl MultiLayerCache {
             }
         }
         let (_, records) = parse_slab_chain_checkpoint(payload)?;
-        arena.restore_chain_checkpoint(pool, records).map(Arc::new).map(Some)
+        let chain = Arc::new(arena.restore_chain_checkpoint(pool, records)?);
+        if promote {
+            let mut inner = self.inner.write().expect("cache lock poisoned");
+            if inner.started && inner.ssd_probe_is_current_for(key, epoch)
+                && !inner.entry_expired(key, CoarseClock::now_millis())
+                && !inner.memory.contains_key(key) && !inner.pmem.contains_key(key)
+                && inner.disk_index.contains_key(key)
+                && inner.memory_slab_pool.as_ref().is_some_and(|(current, current_pool)| {
+                    Arc::ptr_eq(current, &arena) && *current_pool == pool
+                })
+            {
+                inner.record_hit(key, chain.parent().as_slice().len());
+                let charge = chain.total_slot_bytes();
+                if inner.ssd_refill_eligible(key) && charge <= inner.memory_capacity_bytes
+                    && inner.retained_payload_admissible(key, charge, None)
+                {
+                    let started = Instant::now();
+                    let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
+                        Arc::clone(&chain), std::sync::OnceLock::new(), true,
+                    )));
+                    inner.admit_memory_payload(key, payload, started);
+                }
+            }
+            drop(inner);
+            self.drain_eviction_records();
+        }
+        Ok(Some(chain))
     }
 
     /// Return a versioned, checksummed checkpoint for this DRAM chain.
@@ -9100,6 +9137,17 @@ impl MultiLayerCache {
             Arc::clone(&next), shared, current.spill_to_ssd,
         )));
         let old_padding = resident.value.slot_padding_bytes();
+        // A promoted chain may still have an SSD copy. Remove that version
+        // before publishing changed children, so a restart cannot reload it.
+        if inner.disk_index.contains_key(key) {
+            inner.delete_ssd_block(key)?;
+            inner.append_disk_manifest_delete(key)?;
+            if let Some(bytes) = inner.remove_disk_index(key) {
+                inner.ssd_bytes = inner.ssd_bytes.saturating_sub(bytes);
+                inner.stats.disk_bytes = inner.ssd_bytes;
+            }
+            inner.disk_order.remove(key);
+        }
         inner.memory_slot_padding_bytes = inner.memory_slot_padding_bytes - old_padding + payload.slot_padding_bytes();
         inner.note_ssd_probe_mutation(key);
         inner.memory.get_mut(key).expect("resident validated").value = payload;

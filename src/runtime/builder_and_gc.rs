@@ -3161,27 +3161,32 @@ impl CacheInner {
         self.incoming_ssd_block_is_colder_than_existing_groups(key, &request, logical_bytes, false)
     }
 
-    fn put_ssd_bypass_if_absent(&mut self, key: &CacheKey, value: &[u8]) -> bool {
-        if self.ssd_capacity_bytes == 0 {
+    fn ssd_copy_blocks_demotion(&mut self, key: &CacheKey) -> bool {
+        if !self.disk_index.contains_key(key) {
             return false;
         }
-        if self.disk_index.contains_key(key) {
-            let SsdTierStore::External { store, .. } = &self.ssd_store else {
-                return false;
-            };
-            // An external cache can reclaim the block while it is resident
-            // in DRAM. Only a definitive miss permits replacing the copy.
-            let store_key = Self::inline_ssd_store_key(key);
-            if !matches!(store.probe(Self::inline_ssd_store_key_str(&store_key)), Err(CacheError::NotFound))
-                || self.append_disk_manifest_delete(key).is_err()
-            {
-                return false;
-            }
-            if let Some(bytes) = self.remove_disk_index(key) {
-                self.ssd_bytes = self.ssd_bytes.saturating_sub(bytes);
-                self.stats.disk_bytes = self.ssd_bytes;
-            }
-            self.disk_order.remove(key);
+        let SsdTierStore::External { store, .. } = &self.ssd_store else {
+            return true;
+        };
+        // An external cache can reclaim the block while it is resident in
+        // DRAM. Only a definitive miss permits replacing the copy.
+        let store_key = Self::inline_ssd_store_key(key);
+        if !matches!(store.probe(Self::inline_ssd_store_key_str(&store_key)), Err(CacheError::NotFound))
+            || self.append_disk_manifest_delete(key).is_err()
+        {
+            return true;
+        }
+        if let Some(bytes) = self.remove_disk_index(key) {
+            self.ssd_bytes = self.ssd_bytes.saturating_sub(bytes);
+            self.stats.disk_bytes = self.ssd_bytes;
+        }
+        self.disk_order.remove(key);
+        false
+    }
+
+    fn put_ssd_bypass_if_absent(&mut self, key: &CacheKey, value: &[u8]) -> bool {
+        if self.ssd_capacity_bytes == 0 || self.ssd_copy_blocks_demotion(key) {
+            return false;
         }
         if !self.ssd_write_budget_admits(key) {
             return false;
@@ -3318,8 +3323,8 @@ impl CacheInner {
     }
 
     fn demote_slab_chain(&mut self, key: &CacheKey, chain: &SlabAllocationChain) -> bool {
-        if self.ssd_capacity_bytes == 0 || self.disk_index.contains_key(key)
-            || !self.demotion_is_worthwhile(key)
+        if self.ssd_capacity_bytes == 0 || !self.demotion_is_worthwhile(key)
+            || self.ssd_copy_blocks_demotion(key)
         {
             return false;
         }

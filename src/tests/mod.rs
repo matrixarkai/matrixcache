@@ -15957,11 +15957,24 @@ mod tests {
             assert!(cache.get_memory_chain(&key).is_none());
             assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"parent");
             assert!(matches!(cache.get_bytes_with_tier(&key), Err(CacheError::UnsupportedCodec(CACHE_CODEC_SLAB_CHAIN))));
+            cache.set_capacity_for_tier(CacheTier::Memory, 256);
+            cache.set_ssd_promotion_min_hits(2);
+            assert!(cache.get_chain_with_promotion(&key).unwrap().is_some());
+            assert!(cache.get_memory_chain(&key).is_none());
+            let current = cache.get_chain_with_promotion(&key).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&current, &cache.get_memory_chain(&key).unwrap()));
+            assert!(cache.inner.read().unwrap().disk_index.contains_key(&key));
+            cache.edit_memory_chain_if_current(
+                &key, &current, SlabChainEdit::Replace { position: 0, required_bytes: 64, payload: b"updated" },
+            ).unwrap();
+            assert!(!cache.inner.read().unwrap().disk_index.contains_key(&key));
+            assert_eq!(current.children().next().unwrap().as_slice(), b"second");
+            cache.set_capacity_for_tier(CacheTier::Memory, 0);
         }
         let (cache, _, _) = open();
         cache.recover_disk_index().unwrap();
         let restored = cache.get_chain(&key).unwrap().unwrap();
-        assert_eq!(restored.children().map(SlabAllocation::as_slice).collect::<Vec<_>>(), [b"second".as_slice(), b"first"]);
+        assert_eq!(restored.children().map(SlabAllocation::as_slice).collect::<Vec<_>>(), [b"updated".as_slice(), b"first"]);
         assert!(cache.get_memory_chain(&key).is_none());
         assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO && ttl <= Duration::from_secs(60)));
         cache.remove(&key).unwrap();
