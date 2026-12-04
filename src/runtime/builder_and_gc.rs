@@ -1074,8 +1074,12 @@ impl CacheInner {
     /// it is `false` only for a build with the embedded store whose directory
     /// holds no `shard-*` entry. Any other build, and any directory that cannot
     /// be read, answers `true` and keeps the file probes exactly as they were.
+    fn mirrors_ssd_block_files(&self) -> bool {
+        !self.ssd_store.has_authoritative_recovery_inventory()
+    }
+
     fn legacy_block_files_possible(&self) -> bool {
-        self.legacy_block_files_possible.load(Ordering::Relaxed)
+        self.mirrors_ssd_block_files() && self.legacy_block_files_possible.load(Ordering::Relaxed)
     }
 
     fn probe_legacy_block_files(disk_dir: &Path) -> bool {
@@ -1399,7 +1403,7 @@ impl CacheInner {
         self.note_ssd_probe_mutation(key);
         self.charge_ssd_write(block.len() as u64);
         #[cfg(not(feature = "rocksdb-ssd"))]
-        {
+        if self.mirrors_ssd_block_files() {
             self.note_expiring_ssd_files(&block)?;
             let path = self.disk_path(key);
             let parent = path.parent().unwrap_or(&self.disk_dir).to_path_buf();
@@ -1447,14 +1451,16 @@ impl CacheInner {
         let written: u64 = entries.iter().map(|(_, block)| block.len() as u64).sum();
         self.charge_ssd_write(written);
         #[cfg(not(feature = "rocksdb-ssd"))]
-        for (key, block) in &entries {
-            self.note_expiring_ssd_files(block)?;
-            let path = self.disk_path(key);
-            let parent = path.parent().unwrap_or(&self.disk_dir).to_path_buf();
-            let durable = self.ssd_block_durability;
-            creating_the_directory_if_missing(&parent, || {
-                write_cache_block_atomic(&path, block, durable)
-            })?;
+        if self.mirrors_ssd_block_files() {
+            for (key, block) in &entries {
+                self.note_expiring_ssd_files(block)?;
+                let path = self.disk_path(key);
+                let parent = path.parent().unwrap_or(&self.disk_dir).to_path_buf();
+                let durable = self.ssd_block_durability;
+                creating_the_directory_if_missing(&parent, || {
+                    write_cache_block_atomic(&path, block, durable)
+                })?;
+            }
         }
         self.ssd_store.put_batch(
             entries
@@ -1565,6 +1571,9 @@ impl CacheInner {
         }
         #[cfg(not(feature = "rocksdb-ssd"))]
         {
+            if self.ssd_store.has_authoritative_recovery_inventory() {
+                return Ok(());
+            }
             fs::create_dir_all(&self.disk_dir)?;
             let manifest_path = self.manifest_path();
             let temp_path = self
@@ -1588,6 +1597,9 @@ impl CacheInner {
 
     #[cfg(not(feature = "rocksdb-ssd"))]
     fn append_disk_manifest_op(&self, op: CacheManifestOp) -> Result<(), CacheError> {
+        if self.ssd_store.has_authoritative_recovery_inventory() {
+            return Ok(());
+        }
         let mut line = op.encode_line();
         line.push('\n');
         creating_the_directory_if_missing(&self.disk_dir, || {
@@ -2020,68 +2032,82 @@ impl CacheInner {
         Ok(report)
     }
 
+    fn install_recovered_ssd_inventory(
+        &mut self, recovered: Vec<(String, usize, Option<u64>)>,
+    ) -> Result<CacheRecoverReport, CacheError> {
+        let mut report = CacheRecoverReport::default();
+        let mut recovered_index = AHashMap::new();
+        let mut recovered_order = VecDeque::new();
+        let mut recovered_bytes = 0u64;
+        let wall_now = unix_epoch_millis();
+        let coarse_now = CoarseClock::now_millis();
+        for (store_key, block_len, expiry) in recovered {
+            report.scanned_files = report.scanned_files.saturating_add(1);
+            let Some(record) = CacheManifestRecord::decode_line(&store_key) else {
+                report.skipped_files = report.skipped_files.saturating_add(1);
+                continue;
+            };
+            let key = record.key();
+            if let Some(deadline) = expiry {
+                if deadline <= wall_now {
+                    self.delete_ssd_block(&key)?;
+                    report.skipped_files = report.skipped_files.saturating_add(1);
+                    continue;
+                }
+                self.ttl_in_use = true;
+                self.set_entry_expiry(&key, deadline - wall_now, coarse_now);
+            }
+            let block_len = block_len as u64;
+            if recovered_index
+                .insert(self.shared_key(&key), block_len)
+                .is_some()
+            {
+                report.skipped_files = report.skipped_files.saturating_add(1);
+                continue;
+            }
+            recovered_order.push_back(key.clone());
+            recovered_bytes = recovered_bytes.saturating_add(block_len);
+            report.recovered_files = report.recovered_files.saturating_add(1);
+            report.recovered_bytes = report.recovered_bytes.saturating_add(block_len);
+            let block_kind = infer_block_kind(&key);
+            let routing_slot = extract_routing_slot(&key);
+            let shared = self.shared_key(&key);
+            self.set_metadata_if_absent(shared, CacheEntryMeta::new(
+                block_kind,
+                routing_slot,
+                0,
+                0,
+                0,
+                CacheAdmissionReason::MemoryOnly,
+            ));
+        }
+        self.disk_index = recovered_index;
+        self.rebuild_record_key_index();
+        self.disk_order = recovered_order.into_iter().collect();
+        self.ssd_bytes = recovered_bytes;
+        Ok(report)
+    }
+
     fn recover_disk_index_locked(&mut self) -> Result<CacheRecoverReport, CacheError> {
         #[cfg(feature = "rocksdb-ssd")]
         {
-            let mut report = CacheRecoverReport::default();
-            let mut recovered_index = AHashMap::new();
-            let mut recovered_order = VecDeque::new();
-            let mut recovered_bytes = 0u64;
             let mut recovered = Vec::new();
             self.ssd_store
                 .recover_view_data(&mut |store_key: &str, view: StringViewBuffer| {
                     recovered.push((store_key.to_string(), view.size(), view.cache_block_expiry));
                 })?;
-            let wall_now = unix_epoch_millis();
-            let coarse_now = CoarseClock::now_millis();
-            for (store_key, block_len, expiry) in recovered {
-                report.scanned_files = report.scanned_files.saturating_add(1);
-                let Some(record) = CacheManifestRecord::decode_line(&store_key) else {
-                    report.skipped_files = report.skipped_files.saturating_add(1);
-                    continue;
-                };
-                let key = record.key();
-                if let Some(deadline) = expiry {
-                    if deadline <= wall_now {
-                        self.delete_ssd_block(&key)?;
-                        report.skipped_files = report.skipped_files.saturating_add(1);
-                        continue;
-                    }
-                    self.ttl_in_use = true;
-                    self.set_entry_expiry(&key, deadline - wall_now, coarse_now);
-                }
-                let block_len = block_len as u64;
-                if recovered_index
-                    .insert(self.shared_key(&key), block_len)
-                    .is_some()
-                {
-                    report.skipped_files = report.skipped_files.saturating_add(1);
-                    continue;
-                }
-                recovered_order.push_back(key.clone());
-                recovered_bytes = recovered_bytes.saturating_add(block_len);
-                report.recovered_files = report.recovered_files.saturating_add(1);
-                report.recovered_bytes = report.recovered_bytes.saturating_add(block_len);
-                let block_kind = infer_block_kind(&key);
-                let routing_slot = extract_routing_slot(&key);
-                let shared = self.shared_key(&key);
-                self.set_metadata_if_absent(shared, CacheEntryMeta::new(
-                    block_kind,
-                    routing_slot,
-                    0,
-                    0,
-                    0,
-                    CacheAdmissionReason::MemoryOnly,
-                ));
-            }
-            self.disk_index = recovered_index;
-            self.rebuild_record_key_index();
-            self.disk_order = recovered_order.into_iter().collect();
-            self.ssd_bytes = recovered_bytes;
-            Ok(report)
+            self.install_recovered_ssd_inventory(recovered)
         }
         #[cfg(not(feature = "rocksdb-ssd"))]
         {
+            if self.ssd_store.has_authoritative_recovery_inventory() {
+                let mut recovered = Vec::new();
+                self.ssd_store.visit_recovery_view_data(&mut |key, view| {
+                    recovered.push((key.to_owned(), view.size(), view.cache_block_expiry));
+                    true
+                })?;
+                return self.install_recovered_ssd_inventory(recovered);
+            }
             let manifest_path = self.manifest_path();
             if !manifest_path.exists() {
                 self.disk_index.clear();
