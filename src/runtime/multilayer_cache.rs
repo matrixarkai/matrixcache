@@ -1373,21 +1373,22 @@ impl CacheInner {
     }
 
     fn memory_payload(&self, value: Arc<[u8]>) -> MemoryPayload {
-        if let Some((arena, pool)) = &self.memory_slab_pool {
-            if let Ok(allocation) = arena.allocate(*pool, value.len(), &value) {
-                let slot_bytes = allocation.slot_bytes();
-                if slot_bytes > self.memory_capacity_bytes {
-                    return MemoryPayload::Heap(value);
-                }
-                return MemoryPayload::Slab(Box::new(SlabMemoryPayload {
-                    bytes: allocation.clone().into_bytes(),
-                    allocation,
-                    slot_bytes,
-                    shared: std::sync::OnceLock::new(),
-                }));
-            }
+        self.slab_memory_payload(&value).unwrap_or(MemoryPayload::Heap(value))
+    }
+
+    fn slab_memory_payload(&self, value: &[u8]) -> Option<MemoryPayload> {
+        let (arena, pool) = self.memory_slab_pool.as_ref()?;
+        let allocation = arena.allocate(*pool, value.len(), value).ok()?;
+        let slot_bytes = allocation.slot_bytes();
+        if slot_bytes > self.memory_capacity_bytes {
+            return None;
         }
-        MemoryPayload::Heap(value)
+        Some(MemoryPayload::Slab(Box::new(SlabMemoryPayload {
+            bytes: allocation.clone().into_bytes(),
+            allocation,
+            slot_bytes,
+            shared: std::sync::OnceLock::new(),
+        })))
     }
 
     /// Put an entry in the memory tier, bringing its metadata with it.
@@ -1932,6 +1933,44 @@ struct CachePromotionQueue {
 struct MemoryResident {
     value: MemoryPayload,
     meta: Option<CacheEntryMeta>,
+}
+
+enum IncomingCacheValue {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl AsRef<[u8]> for IncomingCacheValue {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
+impl IncomingCacheValue {
+    fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    fn existing_shared(&self) -> Option<&Arc<[u8]>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Shared(value) => Some(value),
+        }
+    }
+
+    fn share(&mut self) -> Arc<[u8]> {
+        match self {
+            Self::Shared(value) => Arc::clone(value),
+            Self::Owned(value) => {
+                let value: Arc<[u8]> = Arc::from(std::mem::take(value));
+                *self = Self::Shared(Arc::clone(&value));
+                value
+            }
+        }
+    }
 }
 
 enum MemoryPayload {
@@ -8557,16 +8596,8 @@ impl MultiLayerCache {
         result
     }
 
-    /// Caches bytes the caller already holds behind a handle, without copying
-    /// them.
-    ///
-    /// The write-side counterpart to [`Self::get_shared`]. Every other write
-    /// takes a `Vec<u8>` and the cache copies it into an `Arc<[u8]>`, because
-    /// that is where a refcount lives beside the bytes and a `Vec` cannot be
-    /// handed over in place. A caller that already has an `Arc<[u8]>` -- one it
-    /// read out of this cache, or one it shares with something else -- had to
-    /// `to_vec` it and let the cache copy that, two payload-sized copies to
-    /// store bytes already in the right shape.
+    /// Caches caller-owned shared bytes. Heap-backed tiers can retain the
+    /// caller's allocation. Slab-backed DRAM copies directly into its slot.
     ///
     /// The entry is placed exactly as [`Self::put`] places it, across whichever
     /// tiers the admission decision admits. The value is immutable once cached,
@@ -14477,7 +14508,7 @@ impl CacheInner {
         value: Vec<u8>,
         request: Option<CacheAdmissionRequest>,
     ) -> Result<(), CacheError> {
-        self.put_with_request_shared(key, Arc::<[u8]>::from(value), request)
+        self.put_with_request_value(key, IncomingCacheValue::Owned(value), request, None)
     }
 
     fn put_with_request_shared(
@@ -14496,11 +14527,21 @@ impl CacheInner {
         request: Option<CacheAdmissionRequest>,
         ttl_override_millis: Option<u64>,
     ) -> Result<(), CacheError> {
+        self.put_with_request_value(key, IncomingCacheValue::Shared(value), request, ttl_override_millis)
+    }
+
+    fn put_with_request_value(
+        &mut self,
+        key: &CacheKey,
+        mut value: IncomingCacheValue,
+        request: Option<CacheAdmissionRequest>,
+        ttl_override_millis: Option<u64>,
+    ) -> Result<(), CacheError> {
         let ttl_millis = ttl_override_millis.unwrap_or(self.default_ttl_millis);
-        let outcome = self.put_with_request_inner(key, Arc::clone(&value), request, ttl_millis);
+        let outcome = self.put_with_request_inner(key, &mut value, request, ttl_millis);
         let stale_ssd = if matches!(outcome, Ok(false)) && self.disk_index.contains_key(key) {
             self.read_ssd_block(key)?
-                .map(|block| cache_block_matches_value(&block, &value))
+                .map(|block| cache_block_matches_value(&block, value.as_ref()))
                 .transpose()?
                 != Some(true)
         } else {
@@ -14527,18 +14568,12 @@ impl CacheInner {
         outcome.map(|_| ())
     }
 
-    /// One allocation for the bytes, shared by every tier that takes them.
-    ///
-    /// This used to take a `Vec` and hand each tier `value.clone()`, and each
-    /// tier then copied that clone into an `Arc` of its own -- two
-    /// payload-sized copies for a write the memory tier accepted, four when the
-    /// PMEM tier took it as well, and in that case the two tiers held two
-    /// separate allocations of identical bytes. Nothing here needs an owned
-    /// `Vec`: the SSD path only reads the bytes to encode a block from them.
+    /// Copy directly into a slab when possible. Allocate a shared heap payload
+    /// only when a resident tier needs it, and share that allocation across tiers.
     fn put_with_request_inner(
         &mut self,
         key: &CacheKey,
-        value: Arc<[u8]>,
+        value: &mut IncomingCacheValue,
         request: Option<CacheAdmissionRequest>,
         ttl_millis: u64,
     ) -> Result<bool, CacheError> {
@@ -14566,12 +14601,7 @@ impl CacheInner {
         {
             let capacity = self.memory_capacity_bytes.saturating_add(self.pmem_capacity_bytes);
             let retained_limit = capacity.saturating_add(capacity.saturating_mul(3) / 10);
-            let already_held = self.memory.get(key).is_some_and(|held| held.value.holds_shared(&value))
-                || self.pmem_value(key).is_some_and(|held| Arc::ptr_eq(held, &value))
-                || self.pins_for(key).entries.get(key).is_some_and(|entry| {
-                    entry.values.iter().any(|(held, count)| *count != 0
-                        && std::ptr::eq(held.as_ptr(), Arc::as_ptr(&value)))
-                });
+            let already_held = value.existing_shared().is_some_and(|shared| self.holds_write_value(key, shared));
             let incoming = if already_held { 0 } else { value.len() };
             if self.pin_registry.payload_bytes().saturating_add(incoming as u64) > retained_limit as u64 {
                 if !admit_ssd {
@@ -14593,7 +14623,7 @@ impl CacheInner {
                 decision.reason,
             );
             self.apply_put_ttl_override(key, ttl_millis);
-            if !self.put_memory_shared(key, Arc::clone(&value))
+            if !self.put_memory_value(key, value)
                 && matches!(
                     self.tiering_policy.data_placement,
                     CacheDataPlacement::Tiered
@@ -14610,7 +14640,7 @@ impl CacheInner {
                 );
                 self.apply_put_ttl_override(key, ttl_millis);
                 pmem_admitted_via_memory_fallback =
-                    self.put_pmem_shared_with_deadline(key, Arc::clone(&value), true, deadline);
+                    self.put_pmem_shared_with_deadline(key, value.share(), true, deadline);
             }
         } else if !self.ssd_instance_only {
             self.stats.memory_admission_rejected += 1;
@@ -14636,7 +14666,7 @@ impl CacheInner {
                 decision.reason,
             );
             self.apply_put_ttl_override(key, ttl_millis);
-            let _ = self.put_pmem_shared_with_deadline(key, Arc::clone(&value), true, deadline);
+            let _ = self.put_pmem_shared_with_deadline(key, value.share(), true, deadline);
         } else if !self.ssd_instance_only {
             self.stats.pmem_admission_rejected =
                 self.stats.pmem_admission_rejected.saturating_add(1);
@@ -14697,7 +14727,7 @@ impl CacheInner {
                 return Ok(false);
             }
         }
-        let block = encode_cache_block_with_expiry(&value, self.block_options, deadline)?;
+        let block = encode_cache_block_with_expiry(value.as_ref(), self.block_options, deadline)?;
         let compressed = is_encoded_compressed_block(&block);
         let block_len = block.len();
         if block_len > self.tiering_policy.max_ssd_block_bytes
