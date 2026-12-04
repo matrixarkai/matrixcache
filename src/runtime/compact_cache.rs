@@ -8,6 +8,17 @@ use std::sync::RwLock;
 
 const ENTRIES: usize = 8;
 
+/// Decision made for each entry during a compact-cache purge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactPurge {
+    /// Retain this entry and continue.
+    Keep,
+    /// Remove this entry and continue.
+    Remove,
+    /// Stop now, retaining this entry and all entries still unvisited.
+    Abort,
+}
+
 /// Outcome of writing a key into a fixed compact cache.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FixedCompactSet<K, V> {
@@ -28,6 +39,12 @@ impl<K: Eq, V> Bucket<K, V> {
         self.slots
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|(stored, _)| stored == key))
+    }
+
+    fn remove(&mut self, index: usize) -> (K, V) {
+        let entry = self.slots[index].take().expect("occupied slot");
+        self.slots[index..].rotate_left(1);
+        entry
     }
 }
 
@@ -114,15 +131,96 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
     pub fn remove(&self, key: &K) -> Option<V> {
         let mut bucket = self.bucket(key).write().expect("compact bucket poisoned");
         let index = bucket.position(key)?;
-        let (_, value) = bucket.slots[index].take().expect("occupied slot");
-        bucket.slots[index..].rotate_left(1);
+        let (_, value) = bucket.remove(index);
         Some(value)
+    }
+
+    /// Filters entries from most to least recent within each bucket.
+    ///
+    /// Returns false if the filter aborts. Earlier removals remain in effect.
+    /// The filter runs under the bucket's write lock and must not call back
+    /// into this cache. Other threads may access buckets outside the current scan.
+    pub fn purge(&self, mut filter: impl FnMut(&K, &V) -> CompactPurge) -> bool {
+        for lock in &self.buckets {
+            let mut bucket = lock.write().expect("compact bucket poisoned");
+            let mut index = 0;
+            while let Some((key, value)) = bucket.slots.get(index).and_then(Option::as_ref) {
+                match filter(key, value) {
+                    CompactPurge::Keep => index += 1,
+                    CompactPurge::Remove => {
+                        bucket.remove(index);
+                    }
+                    CompactPurge::Abort => return false,
+                }
+            }
+        }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purge_keeps_prior_removals_and_leaves_abort_and_unvisited_entries() {
+        let cache = FixedCompactCache::new(NonZeroUsize::MIN);
+        for key in 1..=8 {
+            cache.set(key, key * 2);
+        }
+        let mut visited = Vec::new();
+        assert!(!cache.purge(|&key, &value| {
+            assert_eq!(value, key * 2);
+            visited.push(key);
+            match key {
+                8 | 7 => CompactPurge::Remove,
+                5 => CompactPurge::Abort,
+                _ => CompactPurge::Keep,
+            }
+        }));
+        assert_eq!(visited, [8, 7, 6, 5]);
+        assert_eq!(cache.peek(&8), None);
+        assert_eq!(cache.peek(&7), None);
+        assert_eq!(cache.peek(&5), Some(10));
+        assert_eq!(cache.peek(&1), Some(2));
+        assert!(cache.purge(|_, _| CompactPurge::Remove));
+        assert!((1..=8).all(|key| cache.peek(&key).is_none()));
+    }
+
+    #[test]
+    fn purge_does_not_lock_other_buckets() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = FixedCompactCache::new(NonZeroUsize::new(2).unwrap());
+        let other = (2..1024)
+            .find(|key| !std::ptr::eq(cache.bucket(&1), cache.bucket(key)))
+            .expect("a key in the other bucket");
+        cache.set(1, 10);
+        cache.set(other, 20);
+        std::thread::scope(|scope| {
+            let (entered, ready) = mpsc::channel();
+            let (resume, released) = mpsc::channel();
+            let cache = &cache;
+            scope.spawn(move || {
+                cache.purge(|&key, _| {
+                    if key == 1 {
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                        CompactPurge::Abort
+                    } else {
+                        CompactPurge::Keep
+                    }
+                });
+            });
+            ready.recv().unwrap();
+            let (result, completed) = mpsc::channel();
+            scope.spawn(move || result.send(cache.peek(&other)).unwrap());
+            let value = completed.recv_timeout(Duration::from_secs(2));
+            resume.send(()).unwrap();
+            assert_eq!(value.unwrap(), Some(20));
+        });
+    }
 
     #[test]
     fn cachelib_fixed_bucket_trace() {
