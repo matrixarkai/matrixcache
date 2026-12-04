@@ -5,7 +5,7 @@ use crate::{CacheKey, CacheKeyOrder};
 use ahash::AHashMap;
 use smallvec::SmallVec;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// A typed object could not be admitted.
@@ -59,7 +59,7 @@ impl<T> State<T> {
 /// entries are removed when either budget would be exceeded. A retained handle
 /// remains valid after removal, replacement, expiration, or eviction.
 pub struct ObjectCache<T> {
-    state: Mutex<State<T>>,
+    state: RwLock<State<T>>,
     max_entries: usize,
     max_bytes: usize,
 }
@@ -68,7 +68,7 @@ impl<T> ObjectCache<T> {
     /// Creates a cache bounded by resident entry count and charged bytes.
     pub fn new(max_entries: NonZeroUsize, max_bytes: NonZeroUsize) -> Self {
         Self {
-            state: Mutex::new(State {
+            state: RwLock::new(State {
                 entries: AHashMap::new(),
                 order: CacheKeyOrder::new(),
                 bytes: 0,
@@ -80,7 +80,7 @@ impl<T> ObjectCache<T> {
 
     /// Looks up a live object and refreshes its position in the eviction order.
     pub fn get(&self, key: &CacheKey) -> Option<Arc<T>> {
-        let mut state = self.state.lock().expect("object cache poisoned");
+        let mut state = self.state.write().expect("object cache poisoned");
         let entry = state.entries.get(key)?;
         if entry
             .expires
@@ -94,6 +94,18 @@ impl<T> ObjectCache<T> {
         let object = Arc::clone(&entry.object);
         state.order.move_to_back(key);
         Some(object)
+    }
+
+    /// Acquires a handle to the resident object without changing its recency.
+    ///
+    /// This can return an expired object whose expiry has not yet been
+    /// observed. Use [`Self::get`] when expiry should be enforced.
+    pub fn inspect(&self, key: &CacheKey) -> Option<Arc<T>> {
+        let state = self.state.read().expect("object cache poisoned");
+        state
+            .entries
+            .get(key)
+            .map(|entry| Arc::clone(&entry.object))
     }
 
     /// Inserts if the key has no live value. A rejected insert returns the input handle.
@@ -132,7 +144,7 @@ impl<T> ObjectCache<T> {
             return Err((ObjectCacheError::TooLarge, object));
         }
         let mut discarded: SmallVec<[Arc<T>; 4]> = SmallVec::new();
-        let mut state = self.state.lock().expect("object cache poisoned");
+        let mut state = self.state.write().expect("object cache poisoned");
         let now = Instant::now();
         let expires = match ttl {
             Some(ttl) => match now.checked_add(ttl) {
@@ -191,7 +203,7 @@ impl<T> ObjectCache<T> {
     pub fn remove(&self, key: &CacheKey) -> Option<Arc<T>> {
         let entry = self
             .state
-            .lock()
+            .write()
             .expect("object cache poisoned")
             .remove(key)?;
         (!entry.expired(Instant::now())).then_some(entry.object)
@@ -199,7 +211,7 @@ impl<T> ObjectCache<T> {
 
     /// Returns resident accounting, including entries whose expiry has not been observed.
     pub fn stats(&self) -> ObjectCacheStats {
-        let state = self.state.lock().expect("object cache poisoned");
+        let state = self.state.read().expect("object cache poisoned");
         ObjectCacheStats {
             entries: state.entries.len(),
             bytes: state.bytes,
@@ -210,6 +222,41 @@ impl<T> ObjectCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_retains_resident_identity_without_observing_expiry_or_recency() {
+        let cache = ObjectCache::new(nz(2), nz(8));
+        cache
+            .insert(key("expired"), Arc::new(7), nz(4), Some(Duration::ZERO))
+            .unwrap();
+        let held = cache.inspect(&key("expired")).unwrap();
+        assert_eq!(*held, 7);
+        assert_eq!(cache.get(&key("expired")), None);
+        assert_eq!(cache.inspect(&key("expired")), None);
+        cache.insert(key("old"), Arc::new(1), nz(4), None).unwrap();
+        cache
+            .insert(key("fresh"), Arc::new(2), nz(4), None)
+            .unwrap();
+        assert_eq!(cache.inspect(&key("old")).as_deref(), Some(&1));
+        cache.insert(key("next"), Arc::new(3), nz(4), None).unwrap();
+        assert_eq!(cache.inspect(&key("old")), None);
+        assert_eq!(*held, 7);
+    }
+
+    #[test]
+    fn inspection_shares_the_state_read_lock() {
+        let cache = ObjectCache::new(nz(2), nz(8));
+        cache.insert(key("a"), Arc::new(3), nz(4), None).unwrap();
+        let read = cache.state.read().unwrap();
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let cache = &cache;
+            scope.spawn(move || send.send(cache.inspect(&key("a"))).unwrap());
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            drop(read);
+            assert_eq!(result.unwrap().as_deref(), Some(&3));
+        });
+    }
 
     fn key(value: &str) -> CacheKey {
         CacheKey::string(0, value)
