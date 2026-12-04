@@ -2,13 +2,13 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::{CacheKey, CacheKeyOrder};
-use ahash::AHashMap;
+use ahash::{AHashMap, RandomState};
 use smallvec::SmallVec;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-/// A typed object could not be admitted.
+/// A typed object cache could not be configured or admit an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ObjectCacheError {
     #[error("the object key is already resident")]
@@ -17,6 +17,8 @@ pub enum ObjectCacheError {
     TooLarge,
     #[error("the object expiry is outside the supported clock range")]
     InvalidTtl,
+    #[error("each object cache shard needs at least one entry and one byte")]
+    TooManyShards,
 }
 
 /// Current resident object accounting. Expired entries are removed on access.
@@ -219,9 +221,178 @@ impl<T> ObjectCache<T> {
     }
 }
 
+// Independently contended shards should not share the state lock's cache line.
+#[repr(align(64))]
+struct ObjectShard<T>(ObjectCache<T>);
+
+/// A typed object cache with independent shard locks and eviction orders.
+///
+/// Entry and byte budgets are divided across shards. A busy shard can evict an
+/// object while other shards still have space. An object must fit its own shard.
+pub struct ShardedObjectCache<T> {
+    shards: Vec<ObjectShard<T>>,
+    hash: RandomState,
+}
+
+impl<T> ShardedObjectCache<T> {
+    /// Creates a cache with the specified total entry and byte budgets.
+    /// Each shard receives at least one entry and one byte.
+    pub fn new(
+        shards: NonZeroUsize,
+        max_entries: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+    ) -> Result<Self, ObjectCacheError> {
+        let count = shards.get();
+        if count > max_entries.get() || count > max_bytes.get() {
+            return Err(ObjectCacheError::TooManyShards);
+        }
+        let share = |budget: NonZeroUsize, index| {
+            NonZeroUsize::new(budget.get() / count + usize::from(index < budget.get() % count))
+                .expect("nonzero shard budget")
+        };
+        Ok(Self {
+            shards: (0..count)
+                .map(|index| {
+                    ObjectShard(ObjectCache::new(
+                        share(max_entries, index),
+                        share(max_bytes, index),
+                    ))
+                })
+                .collect(),
+            hash: RandomState::new(),
+        })
+    }
+
+    fn shard(&self, key: &CacheKey) -> &ObjectCache<T> {
+        let index = (self.hash.hash_one(key) % self.shards.len() as u64) as usize;
+        &self.shards[index].0
+    }
+
+    /// Looks up a live object and updates its shard's eviction order.
+    pub fn get(&self, key: &CacheKey) -> Option<Arc<T>> {
+        self.shard(key).get(key)
+    }
+
+    /// Reads the resident object without updating recency or processing expiry.
+    pub fn inspect(&self, key: &CacheKey) -> Option<Arc<T>> {
+        self.shard(key).inspect(key)
+    }
+
+    /// Inserts if the key has no live value. A rejected insert returns the input handle.
+    pub fn insert(
+        &self,
+        key: CacheKey,
+        object: Arc<T>,
+        bytes: NonZeroUsize,
+        ttl: Option<Duration>,
+    ) -> Result<(), (ObjectCacheError, Arc<T>)> {
+        self.shard(&key).insert(key, object, bytes, ttl)
+    }
+
+    /// Inserts or replaces an object and returns the prior live handle.
+    pub fn insert_or_replace(
+        &self,
+        key: CacheKey,
+        object: Arc<T>,
+        bytes: NonZeroUsize,
+        ttl: Option<Duration>,
+    ) -> Result<Option<Arc<T>>, (ObjectCacheError, Arc<T>)> {
+        self.shard(&key).insert_or_replace(key, object, bytes, ttl)
+    }
+
+    /// Removes an object and returns its handle if it was live.
+    pub fn remove(&self, key: &CacheKey) -> Option<Arc<T>> {
+        self.shard(key).remove(key)
+    }
+
+    /// Sums the resident accounting of each shard, sampled independently.
+    pub fn stats(&self) -> ObjectCacheStats {
+        let mut total = ObjectCacheStats {
+            entries: 0,
+            bytes: 0,
+        };
+        for shard in &self.shards {
+            let stats = shard.0.stats();
+            total.entries += stats.entries;
+            total.bytes += stats.bytes;
+        }
+        total
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shards_divide_total_budgets_and_evict_only_local_entries() {
+        assert!(matches!(
+            ShardedObjectCache::<u8>::new(nz(3), nz(2), nz(8)),
+            Err(ObjectCacheError::TooManyShards)
+        ));
+        let cache = ShardedObjectCache::new(nz(2), nz(3), nz(9)).unwrap();
+        let keys: [Vec<_>; 2] = std::array::from_fn(|shard| {
+            (0..1024)
+                .map(|n| key(&format!("key-{n}")))
+                .filter(|key| std::ptr::eq(cache.shard(key), &cache.shards[shard].0))
+                .take(2)
+                .collect()
+        });
+        cache
+            .insert(keys[0][0].clone(), Arc::new(1), nz(2), None)
+            .unwrap();
+        cache
+            .insert(keys[0][1].clone(), Arc::new(2), nz(3), None)
+            .unwrap();
+        cache
+            .insert(keys[1][0].clone(), Arc::new(3), nz(4), None)
+            .unwrap();
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 3,
+                bytes: 9
+            }
+        );
+        let held = cache.inspect(&keys[1][0]).unwrap();
+        cache
+            .insert(keys[1][1].clone(), Arc::new(4), nz(4), None)
+            .unwrap();
+        assert_eq!(cache.get(&keys[0][0]).as_deref(), Some(&1));
+        assert_eq!(cache.get(&keys[0][1]).as_deref(), Some(&2));
+        assert_eq!(cache.get(&keys[1][0]), None);
+        assert_eq!(*held, 3);
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 3,
+                bytes: 9
+            }
+        );
+    }
+
+    #[test]
+    fn a_writer_in_one_shard_does_not_block_another() {
+        let cache = ShardedObjectCache::new(nz(2), nz(8), nz(64)).unwrap();
+        let key = (0..1024)
+            .map(|n| key(&format!("key-{n}")))
+            .find(|key| std::ptr::eq(cache.shard(key), &cache.shards[1].0))
+            .unwrap();
+        let held = cache.shards[0].0.state.write().unwrap();
+        std::thread::scope(|scope| {
+            let (send, recv) = std::sync::mpsc::channel();
+            let cache = &cache;
+            scope.spawn(move || {
+                cache
+                    .insert(key.clone(), Arc::new(27), nz(4), None)
+                    .unwrap();
+                send.send(cache.get(&key)).unwrap();
+            });
+            let result = recv.recv_timeout(Duration::from_secs(2));
+            drop(held);
+            assert_eq!(result.unwrap().as_deref(), Some(&27));
+        });
+    }
 
     #[test]
     fn inspect_retains_resident_identity_without_observing_expiry_or_recency() {
