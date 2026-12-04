@@ -395,7 +395,7 @@ mod cold_tier_migration_tests {
         fn visit_values(
             &self,
             keys: &[&str],
-            visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+            visit: &mut SsdBatchValueVisitor<'_>,
         ) -> Result<(), CacheError> {
             let values = self.0.lock().unwrap();
             for (position, key) in keys.iter().enumerate() {

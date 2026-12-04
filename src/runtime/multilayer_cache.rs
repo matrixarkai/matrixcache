@@ -3245,6 +3245,9 @@ struct StagedSsdBatchWrite {
     admission_reason: CacheAdmissionReason,
 }
 
+/// Visits an SSD batch value at its input position.
+pub type SsdBatchValueVisitor<'a> = dyn FnMut(usize, &[u8]) -> Result<(), CacheError> + 'a;
+
 /// A caller-provided SSD cache store for MatrixCache's encoded blocks.
 /// An evicted block must read as `CacheError::NotFound`.
 pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
@@ -3293,7 +3296,7 @@ pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
     fn visit_values(
         &self,
         keys: &[&str],
-        visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+        visit: &mut SsdBatchValueVisitor<'_>,
     ) -> Result<(), CacheError> {
         for (position, value) in self.get_batch(keys)?.into_iter().enumerate() {
             if let Some(value) = value {
