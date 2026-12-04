@@ -624,9 +624,10 @@ mod tests {
         }
         append_checksum(&mut checkpoint);
 
-        let result: Result<ObjectCache<String>, _> = ObjectCache::from_checkpoint(nz(2), nz(2), &checkpoint, |_| {
-            panic!("duplicate or expired object should not be decoded")
-        });
+        let result: Result<ObjectCache<String>, _> =
+            ObjectCache::from_checkpoint(nz(2), nz(2), &checkpoint, |_| {
+                panic!("duplicate or expired object should not be decoded")
+            });
         assert!(matches!(result, Err(CacheError::CorruptBlock(_))));
     }
 
