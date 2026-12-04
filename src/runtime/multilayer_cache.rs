@@ -1839,6 +1839,11 @@ struct ChainFillState {
     read: Mutex<Option<ChainSsdRead>>,
 }
 
+enum ChainMutation<'a> {
+    Edit(SlabChainEdit<'a>),
+    Replace(SlabAllocationChain),
+}
+
 struct ChainSsdRead {
     chain: Arc<SlabAllocationChain>,
     arena: Arc<SlabArena>,
@@ -9223,6 +9228,28 @@ impl MultiLayerCache {
         expected: &Arc<SlabAllocationChain>,
         edit: SlabChainEdit<'_>,
     ) -> Result<(Arc<SlabAllocationChain>, Option<SlabAllocation>), CacheError> {
+        self.mutate_memory_chain_if_current(key, expected, ChainMutation::Edit(edit))
+    }
+
+    /// Replace the whole current DRAM chain, preserving its remaining TTL
+    /// and leaving retained views of the previous parent and children valid.
+    /// The new chain must fit without evicting another entry.
+    pub fn replace_memory_chain_if_current(
+        &self,
+        key: &CacheKey,
+        expected: &Arc<SlabAllocationChain>,
+        replacement: SlabAllocationChain,
+    ) -> Result<Arc<SlabAllocationChain>, CacheError> {
+        self.mutate_memory_chain_if_current(key, expected, ChainMutation::Replace(replacement))
+            .map(|(chain, _)| chain)
+    }
+
+    fn mutate_memory_chain_if_current(
+        &self,
+        key: &CacheKey,
+        expected: &Arc<SlabAllocationChain>,
+        mutation: ChainMutation<'_>,
+    ) -> Result<(Arc<SlabAllocationChain>, Option<SlabAllocation>), CacheError> {
         let mut inner = self.inner.write().expect("cache lock poisoned");
         if !inner.started {
             return Err(CacheError::Stopped);
@@ -9237,13 +9264,25 @@ impl MultiLayerCache {
         if !Arc::ptr_eq(current_chain, expected) {
             return Err(CacheError::ReplaceMismatch);
         }
-        if !inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
-            expected.pool == *pool && expected.parent().belongs_to(arena)
-        }) {
+        let in_pool = |chain: &SlabAllocationChain| inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
+            chain.pool == *pool && chain.parent().belongs_to(arena)
+        });
+        if !in_pool(expected) {
             return Err(CacheError::InvalidConfig("chain is outside the configured DRAM slab pool".into()));
         }
 
-        let (next, detached) = expected.edited(edit)?;
+        let (next, detached, shared) = match mutation {
+            ChainMutation::Edit(edit) => {
+                let (next, detached) = expected.edited(edit)?;
+                (next, detached, current.shared.clone())
+            }
+            ChainMutation::Replace(replacement) => {
+                if !in_pool(&replacement) {
+                    return Err(CacheError::InvalidConfig("replacement chain is outside the configured DRAM slab pool".into()));
+                }
+                (replacement, None, std::sync::OnceLock::new())
+            }
+        };
         let next_bytes = next.total_slot_bytes();
         if next_bytes > current.slot_bytes
             && inner.charged_memory_bytes().saturating_add(next_bytes - current.slot_bytes) > inner.memory_capacity_bytes
@@ -9251,13 +9290,12 @@ impl MultiLayerCache {
             return Err(CacheError::CapacityExceeded);
         }
         let next = Arc::new(next);
-        let shared = current.shared.clone();
         let payload = MemoryPayload::Slab(Box::new(SlabMemoryPayload::from_chain(
             Arc::clone(&next), shared, spill_to_ssd,
         )));
         let old_padding = resident.value.slot_padding_bytes();
-        // A promoted chain may still have an SSD copy. Remove that version
-        // before publishing changed children, so a restart cannot reload it.
+        let old_len = resident.value.len();
+        // Delete a clean SSD copy before publishing a new chain version.
         if inner.disk_index.contains_key(key) {
             inner.delete_ssd_block(key)?;
             inner.append_disk_manifest_delete(key)?;
@@ -9267,6 +9305,7 @@ impl MultiLayerCache {
             }
             inner.disk_order.remove(key);
         }
+        inner.memory_bytes = inner.memory_bytes - old_len + payload.len();
         inner.memory_slot_padding_bytes = inner.memory_slot_padding_bytes - old_padding + payload.slot_padding_bytes();
         inner.note_ssd_probe_mutation(key);
         inner.memory.get_mut(key).expect("resident validated").value = payload;
