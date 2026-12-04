@@ -133,6 +133,14 @@ pub struct SlabChainChild {
     allocation: SlabAllocation,
 }
 
+/// An atomic child edit for a keyed DRAM chain.
+pub enum SlabChainEdit<'a> {
+    Push { required_bytes: usize, payload: &'a [u8] },
+    Pop,
+    /// Positions are counted from the newest child.
+    Replace { position: usize, required_bytes: usize, payload: &'a [u8] },
+}
+
 impl SlabChainChild {
     pub fn into_allocation(self) -> SlabAllocation {
         self.allocation
@@ -140,6 +148,28 @@ impl SlabChainChild {
 }
 
 impl SlabAllocationChain {
+    fn edited(&self, edit: SlabChainEdit<'_>) -> Result<(Self, Option<SlabAllocation>), CacheError> {
+        let mut next = Self {
+            arena: SlabArena { state: Arc::clone(&self.arena.state) },
+            pool: self.pool,
+            parent: self.parent.clone(),
+            children: self.children.clone(),
+        };
+        let detached = match edit {
+            SlabChainEdit::Push { required_bytes, payload } => {
+                let child = next.allocate_child(required_bytes, payload)?;
+                next.push(child)?;
+                None
+            }
+            SlabChainEdit::Pop => Some(next.pop().ok_or(CacheError::NotFound)?),
+            SlabChainEdit::Replace { position, required_bytes, payload } => {
+                let child = next.allocate_child(required_bytes, payload)?;
+                Some(next.replace(position, child)?)
+            }
+        };
+        Ok((next, detached.map(SlabChainChild::into_allocation)))
+    }
+
     pub fn parent(&self) -> &SlabAllocation {
         &self.parent
     }
