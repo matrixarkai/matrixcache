@@ -26,7 +26,19 @@ struct SlabPoolState {
     classes: SlabSizeClasses,
     target_bytes: usize,
     assigned_slabs: usize,
-    rebalance_classes: bool,
+    class_rebalance_policy: SlabClassRebalancePolicy,
+}
+
+/// How a pool selects a donor class when an allocation cannot claim a slab.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SlabClassRebalancePolicy {
+    #[default]
+    Disabled,
+    /// Drain the least occupied slab from any sibling class.
+    LeastOccupied,
+    /// Drain from the class with the most free slot bytes, provided it can
+    /// spare a full slab of slots and retain at least one assigned slab.
+    FreeCapacity,
 }
 
 struct AllocationSlab {
@@ -267,9 +279,24 @@ impl SlabArena {
     /// Each pool keeps one pending move. The failed allocation can be retried
     /// after the slab's handles are released. Disabling cancels a pending move.
     pub fn set_pool_class_rebalancing(&self, pool: usize, enabled: bool) -> Result<(), CacheError> {
+        let policy = if enabled {
+            SlabClassRebalancePolicy::LeastOccupied
+        } else {
+            SlabClassRebalancePolicy::Disabled
+        };
+        self.set_pool_class_rebalance_policy(pool, policy)
+    }
+
+    /// Change the donor policy and cancel a pending reassignment selected under the old policy.
+    pub fn set_pool_class_rebalance_policy(
+        &self,
+        pool: usize,
+        policy: SlabClassRebalancePolicy,
+    ) -> Result<(), CacheError> {
         let mut state = self.state.lock().expect("slab arena lock poisoned");
-        state.pools.get_mut(pool).ok_or(CacheError::NotFound)?.rebalance_classes = enabled;
-        if !enabled {
+        let pool_state = state.pools.get_mut(pool).ok_or(CacheError::NotFound)?;
+        if pool_state.class_rebalance_policy != policy {
+            pool_state.class_rebalance_policy = policy;
             state.cancel_class_rebalance(pool);
         }
         Ok(())
@@ -325,14 +352,43 @@ impl SlabArenaState {
 
     fn request_class_rebalance(&mut self, pool: usize, slot_bytes: usize) {
         let owner = &self.pools[pool];
-        if !owner.rebalance_classes
+        if owner.class_rebalance_policy == SlabClassRebalancePolicy::Disabled
             || owner.assigned_slabs > owner.target_bytes / SlabSizeClasses::SLAB_BYTES
             || self.slabs.iter().any(|slab| slab.pool == pool && slab.reclassify_to.is_some())
         {
             return;
         }
-        if let Some((index, _)) = self.slabs.iter().enumerate()
-            .filter(|(_, slab)| slab.pool == pool && slab.slot_bytes != slot_bytes && !slab.draining)
+        let candidates = self.slabs.iter().enumerate()
+            .filter(|(_, slab)| slab.pool == pool && slab.slot_bytes != slot_bytes && !slab.draining);
+        let donor_class = if owner.class_rebalance_policy == SlabClassRebalancePolicy::FreeCapacity {
+            let mut classes = SmallVec::<[(usize, usize, usize); 8]>::new();
+            for (_, slab) in candidates.clone() {
+                let index = match classes.binary_search_by_key(&slab.slot_bytes, |class| class.0) {
+                    Ok(index) => index,
+                    Err(index) => {
+                        classes.insert(index, (slab.slot_bytes, 0, 0));
+                        index
+                    }
+                };
+                let (_, assigned, free_slots) = &mut classes[index];
+                *assigned += 1;
+                let slots = SlabSizeClasses::SLAB_BYTES / slab.slot_bytes;
+                *free_slots += slots - slab.next_slot + slab.free.len();
+            }
+            let Some((size, _, _)) = classes.into_iter()
+                .filter(|(size, assigned, free_slots)| {
+                    *assigned > 1 && *free_slots >= SlabSizeClasses::SLAB_BYTES / size
+                })
+                .max_by_key(|(size, _, free_slots)| size * free_slots)
+            else {
+                return;
+            };
+            Some(size)
+        } else {
+            None
+        };
+        if let Some((index, _)) = candidates
+            .filter(|(_, slab)| donor_class.is_none_or(|size| slab.slot_bytes == size))
             .min_by_key(|(_, slab)| (slab.next_slot - slab.free.len()) * slab.slot_bytes)
         {
             self.slabs[index].reclassify_to = Some(slot_bytes);
@@ -413,7 +469,7 @@ impl SlabArenaState {
             classes,
             target_bytes,
             assigned_slabs: 0,
-            rebalance_classes: false,
+            class_rebalance_policy: SlabClassRebalancePolicy::Disabled,
         });
         Ok(pool)
     }
@@ -553,6 +609,37 @@ fn slab_arena_shared_byte_slice_keeps_its_slot_until_final_release() {
     drop(tail);
     let reassigned = arena.allocate(receiver, bytes, b"available").unwrap();
     assert_eq!(reassigned.as_slice().as_ptr(), pointer);
+}
+
+#[cfg(test)]
+#[test]
+fn free_capacity_rebalance_preserves_last_slab_and_can_use_spare_slots() {
+    let slab = SlabSizeClasses::SLAB_BYTES;
+    let small = slab / 2;
+    let classes = SlabSizeClasses::from_sizes([small, slab]).unwrap();
+    let one = SlabArena::new(slab);
+    let pool = one.add_pool("one", slab, classes.clone()).unwrap();
+    one.set_pool_class_rebalance_policy(pool, SlabClassRebalancePolicy::FreeCapacity).unwrap();
+    let held = one.allocate(pool, small, b"held").unwrap();
+    assert!(matches!(one.allocate(pool, slab, b"large"), Err(CacheError::CapacityExceeded)));
+    assert!(!held.is_on_draining_slab());
+    assert!(one.allocate(pool, small, b"same class").is_ok());
+
+    let two = SlabArena::new(2 * slab);
+    let pool = two.add_pool("two", 2 * slab, classes).unwrap();
+    two.set_pool_class_rebalance_policy(pool, SlabClassRebalancePolicy::FreeCapacity).unwrap();
+    let first = two.allocate(pool, small, b"first").unwrap();
+    let filler = two.allocate(pool, small, b"filler").unwrap();
+    let second = two.allocate(pool, small, b"second").unwrap();
+    assert!(matches!(two.allocate(pool, slab, b"large"), Err(CacheError::CapacityExceeded)));
+    assert!(!two.has_draining_slabs());
+    drop(filler);
+    assert!(matches!(two.allocate(pool, slab, b"large"), Err(CacheError::CapacityExceeded)));
+    assert!(first.is_on_draining_slab());
+    assert!(!second.is_on_draining_slab());
+    drop(first);
+    assert_eq!(two.allocate(pool, slab, b"large").unwrap().slot_bytes(), slab);
+    assert_eq!(second.as_slice(), b"second");
 }
 
 #[cfg(test)]
