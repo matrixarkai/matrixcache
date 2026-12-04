@@ -2013,13 +2013,14 @@ struct ChainedMemoryPayload {
     bytes: bytes::Bytes,
     slot_bytes: usize,
     shared: std::sync::OnceLock<Arc<[u8]>>,
+    spill_to_ssd: bool,
 }
 
 impl ChainedMemoryPayload {
-    fn new(chain: Arc<SlabAllocationChain>, shared: std::sync::OnceLock<Arc<[u8]>>) -> Self {
+    fn new(chain: Arc<SlabAllocationChain>, shared: std::sync::OnceLock<Arc<[u8]>>, spill_to_ssd: bool) -> Self {
         let slot_bytes = chain.total_slot_bytes();
         let bytes = bytes::Bytes::from_owner(ChainParentView(Arc::clone(&chain)));
-        Self { chain, bytes, slot_bytes, shared }
+        Self { chain, bytes, slot_bytes, shared, spill_to_ssd }
     }
 }
 
@@ -8911,7 +8912,55 @@ impl MultiLayerCache {
     /// Every slot counts toward the DRAM budget. Ordinary byte reads return the
     /// parent payload and owning byte views also retain the attached children.
     pub fn put_memory_chain(&self, key: CacheKey, chain: SlabAllocationChain) -> Result<bool, CacheError> {
-        self.put_memory_chain_with_deadline(key, chain, None)
+        self.put_memory_chain_with_deadline(key, chain, None, false)
+    }
+
+    /// Admit a new chain that can spill to SSD on DRAM eviction.
+    /// Read spilled chains with `get_chain`. Remove the old key before
+    /// changing between scalar and chain values.
+    pub fn put_spillable_memory_chain(&self, key: CacheKey, chain: SlabAllocationChain) -> Result<bool, CacheError> {
+        self.put_memory_chain_with_deadline(key, chain, None, true)
+    }
+
+    /// Read a DRAM chain or reconstruct a spilled chain from SSD.
+    /// An SSD read returns a detached view and leaves the record on SSD.
+    pub fn get_chain(&self, key: &CacheKey) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
+        let (block, arena, pool) = {
+            let inner = self.inner.read().expect("cache lock poisoned");
+            if !inner.started {
+                return Err(CacheError::Stopped);
+            }
+            if inner.entry_expired(key, CoarseClock::now_millis()) {
+                return Ok(None);
+            }
+            if let Some(resident) = inner.memory.get(key) {
+                return Ok(resident.value.chain().cloned());
+            }
+            if inner.pmem.contains_key(key) {
+                return Ok(None);
+            }
+            let Some(block) = inner.read_ssd_block(key)? else { return Ok(None) };
+            if !block.starts_with(CACHE_BLOCK_MAGIC) || block.get(9) != Some(&CACHE_CODEC_SLAB_CHAIN) {
+                return Ok(None);
+            }
+            let (arena, pool) = inner.memory_slab_pool.as_ref()
+                .ok_or_else(|| CacheError::InvalidConfig("chain reads require a DRAM slab pool".into()))?;
+            (block, Arc::clone(arena), *pool)
+        };
+        let header = cache_block_header_len(&block)?;
+        let payload = &block[header..];
+        let size = payload.len() as u64;
+        if block[10..18] != size.to_le_bytes() || block[18..26] != size.to_le_bytes() {
+            return Err(CacheError::CorruptBlock("slab chain block length mismatch".into()));
+        }
+        if header == CACHE_EXPIRY_HEADER_LEN {
+            let deadline = u64::from_le_bytes(block[CACHE_HEADER_LEN..header].try_into().unwrap());
+            if deadline != 0 && deadline <= unix_epoch_millis() {
+                return Ok(None);
+            }
+        }
+        let (_, records) = parse_slab_chain_checkpoint(payload)?;
+        arena.restore_chain_checkpoint(pool, records).map(Arc::new).map(Some)
     }
 
     /// Return a versioned, checksummed checkpoint for this DRAM chain.
@@ -8939,16 +8988,7 @@ impl MultiLayerCache {
     /// Restore a checkpoint under its original key. Expired checkpoints return false.
     /// The new chain uses the configured DRAM slab pool.
     pub fn restore_memory_chain(&self, key: CacheKey, checkpoint: &[u8]) -> Result<bool, CacheError> {
-        let invalid = || CacheError::CorruptBlock("invalid slab chain checkpoint".into());
-        let Some((body, checksum)) = checkpoint.len().checked_sub(4).and_then(|end| checkpoint.split_at_checked(end)) else {
-            return Err(invalid());
-        };
-        if body.len() < 24 || !body.starts_with(SLAB_CHAIN_CHECKPOINT_MAGIC)
-            || crc32c::crc32c(body) != u32::from_le_bytes(checksum.try_into().unwrap())
-        {
-            return Err(invalid());
-        }
-        let deadline = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let (deadline, records) = parse_slab_chain_checkpoint(checkpoint)?;
         if deadline != 0 && deadline <= unix_epoch_millis() {
             return Ok(false);
         }
@@ -8961,12 +9001,12 @@ impl MultiLayerCache {
                 .ok_or_else(|| CacheError::InvalidConfig("chain restore requires a DRAM slab pool".into()))?;
             (Arc::clone(arena), *pool)
         };
-        let chain = arena.restore_chain_checkpoint(pool, &body[16..])?;
-        self.put_memory_chain_with_deadline(key, chain, Some(deadline))
+        let chain = arena.restore_chain_checkpoint(pool, records)?;
+        self.put_memory_chain_with_deadline(key, chain, Some(deadline), false)
     }
 
     fn put_memory_chain_with_deadline(
-        &self, key: CacheKey, chain: SlabAllocationChain, deadline: Option<u64>,
+        &self, key: CacheKey, chain: SlabAllocationChain, deadline: Option<u64>, spill_to_ssd: bool,
     ) -> Result<bool, CacheError> {
         let started = Instant::now();
         let mut inner = self.inner.write().expect("cache lock poisoned");
@@ -8978,12 +9018,17 @@ impl MultiLayerCache {
         if remaining == Some(0) {
             return Ok(false);
         }
-        if inner.pmem_capacity_bytes != 0 || inner.ssd_capacity_bytes != 0
+        if inner.pmem_capacity_bytes != 0 || spill_to_ssd != (inner.ssd_capacity_bytes != 0)
             || !inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
                 chain.pool == *pool && chain.parent().belongs_to(arena)
             })
         {
-            return Err(CacheError::InvalidConfig("chains require the configured slab pool in a DRAM-only cache".into()));
+            return Err(CacheError::InvalidConfig("chain placement requires the configured DRAM slab pool and matching SSD mode".into()));
+        }
+        if spill_to_ssd && (inner.memory.contains_key(&key) || inner.disk_index.contains_key(&key)
+            || inner.read_ssd_block(&key)?.is_some())
+        {
+            return Ok(false);
         }
         let slot_bytes = chain.total_slot_bytes();
         if slot_bytes > inner.memory_capacity_bytes || !inner.retained_payload_admissible(&key, slot_bytes, None) {
@@ -8995,7 +9040,7 @@ impl MultiLayerCache {
             chain.as_ref().len(), 0, CacheAdmissionReason::MemoryOnly,
         );
         let value = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
-            Arc::new(chain), std::sync::OnceLock::new(),
+            Arc::new(chain), std::sync::OnceLock::new(), spill_to_ssd,
         )));
         let admitted = inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key);
         if admitted && deadline.is_some() {
@@ -9051,7 +9096,9 @@ impl MultiLayerCache {
         }
         let next = Arc::new(next);
         let shared = current.shared.clone();
-        let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(Arc::clone(&next), shared)));
+        let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
+            Arc::clone(&next), shared, current.spill_to_ssd,
+        )));
         let old_padding = resident.value.slot_padding_bytes();
         inner.memory_slot_padding_bytes = inner.memory_slot_padding_bytes - old_padding + payload.slot_padding_bytes();
         inner.note_ssd_probe_mutation(key);

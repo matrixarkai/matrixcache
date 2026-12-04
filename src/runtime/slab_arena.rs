@@ -135,6 +135,20 @@ pub struct SlabChainChild {
 
 const SLAB_CHAIN_CHECKPOINT_MAGIC: &[u8; 8] = b"MXCHAIN1";
 
+fn parse_slab_chain_checkpoint(checkpoint: &[u8]) -> Result<(u64, &[u8]), CacheError> {
+    let invalid = || CacheError::CorruptBlock("invalid slab chain checkpoint".into());
+    let Some((body, checksum)) = checkpoint.len().checked_sub(4).and_then(|end| checkpoint.split_at_checked(end)) else {
+        return Err(invalid());
+    };
+    if body.len() < 24 || !body.starts_with(SLAB_CHAIN_CHECKPOINT_MAGIC)
+        || crc32c::crc32c(body) != u32::from_le_bytes(checksum.try_into().unwrap())
+    {
+        return Err(invalid());
+    }
+    let deadline = u64::from_le_bytes(body[8..16].try_into().unwrap());
+    Ok((deadline, &body[16..]))
+}
+
 /// An atomic child edit for a keyed DRAM chain.
 pub enum SlabChainEdit<'a> {
     Push { required_bytes: usize, payload: &'a [u8] },
