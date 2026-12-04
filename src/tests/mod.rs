@@ -15895,6 +15895,35 @@ mod tests {
     }
 
     #[test]
+    fn keyed_slab_chain_survives_eviction_through_owning_parent_views() {
+        let cache = MultiLayerCache::with_options(CacheOptions::new(144, 0, 0));
+        cache.set_replacement_policy_for_tier(CacheTier::Memory, CacheReplacementPolicy::Lru);
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+        let pool = arena.add_pool("chains", capacity, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let mut chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
+        let child = chain.allocate_child(64, b"child").unwrap();
+        chain.push(child).unwrap();
+        let key = CacheKey::string(1, "chain");
+        assert!(cache.put_memory_chain(key.clone(), chain).unwrap());
+        assert_eq!(cache.charged_dram_bytes(), 144);
+        let retained = cache.get_memory_chain(&key).unwrap();
+        let parent = cache.get_memory_bytes(&key).unwrap();
+        assert_eq!(parent.as_ptr(), retained.parent().as_slice().as_ptr());
+        cache.put_memory_only(CacheKey::string(1, "new"), b"next".to_vec());
+        assert!(cache.get_memory_chain(&key).is_none());
+        assert_eq!(retained.children().next().unwrap().as_slice(), b"child");
+        assert_eq!(cache.charged_dram_bytes(), 72);
+        drop(retained);
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 3);
+        assert_eq!(parent.as_ref(), b"parent");
+        drop(parent);
+        assert_eq!(arena.pool_stats(pool).unwrap().classes[&72].live_slots, 1);
+    }
+
+    #[test]
     fn dram_budget_charges_slab_padding_and_heap_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(144, dir.path());

@@ -1349,8 +1349,11 @@ impl CacheInner {
             let compatibility_copy = match &resident.value {
                 MemoryPayload::Heap(_) => None,
                 MemoryPayload::Slab(value) => value.shared.get().map(AsRef::as_ref),
+                MemoryPayload::Chain(value) => value.shared.get().map(AsRef::as_ref),
             };
-            std::iter::once(resident.value.as_ref()).chain(compatibility_copy)
+            let children = resident.value.chain().into_iter()
+                .flat_map(|chain| chain.children().map(SlabAllocation::as_slice));
+            std::iter::once(resident.value.as_ref()).chain(compatibility_copy).chain(children)
         })
     }
 
@@ -2002,6 +2005,22 @@ impl IncomingCacheValue {
 enum MemoryPayload {
     Heap(Arc<[u8]>),
     Slab(Box<SlabMemoryPayload>),
+    Chain(Box<ChainedMemoryPayload>),
+}
+
+struct ChainedMemoryPayload {
+    chain: Arc<SlabAllocationChain>,
+    bytes: bytes::Bytes,
+    slot_bytes: usize,
+    shared: std::sync::OnceLock<Arc<[u8]>>,
+}
+
+struct ChainParentView(Arc<SlabAllocationChain>);
+
+impl AsRef<[u8]> for ChainParentView {
+    fn as_ref(&self) -> &[u8] {
+        self.0.parent().as_slice()
+    }
 }
 
 struct SlabMemoryPayload {
@@ -2024,11 +2043,28 @@ impl AsRef<[u8]> for MemoryPayload {
         match self {
             Self::Heap(value) => value,
             Self::Slab(value) => &value.bytes,
+            Self::Chain(value) => &value.bytes,
         }
     }
 }
 
 impl MemoryPayload {
+    fn chain(&self) -> Option<&Arc<SlabAllocationChain>> {
+        match self {
+            Self::Chain(value) => Some(&value.chain),
+            _ => None,
+        }
+    }
+
+    fn allocations(&self) -> impl Iterator<Item = &SlabAllocation> {
+        let parent = match self {
+            Self::Heap(_) => None,
+            Self::Slab(value) => Some(&value.allocation),
+            Self::Chain(value) => Some(value.chain.parent()),
+        };
+        parent.into_iter().chain(self.chain().into_iter().flat_map(|chain| chain.children()))
+    }
+
     fn len(&self) -> usize {
         self.as_ref().len()
     }
@@ -2037,6 +2073,7 @@ impl MemoryPayload {
         match self {
             Self::Heap(_) => 0,
             Self::Slab(value) => value.slot_bytes - value.bytes.len(),
+            Self::Chain(value) => value.slot_bytes - value.bytes.len(),
         }
     }
 
@@ -2044,6 +2081,7 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => value,
             Self::Slab(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
+            Self::Chain(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
         }
     }
 
@@ -2051,6 +2089,7 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => Arc::ptr_eq(value, candidate),
             Self::Slab(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
+            Self::Chain(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
         }
     }
 
@@ -2058,6 +2097,7 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => bytes::Bytes::from_owner(Arc::clone(value)),
             Self::Slab(value) => value.bytes.clone(),
+            Self::Chain(value) => value.bytes.clone(),
         }
     }
 }
@@ -7443,18 +7483,23 @@ impl MultiLayerCache {
     /// Slab-backed values lazily create a compatibility copy on the first
     /// shared read. Use [`Self::get_memory_bytes`] to read directly from the slab.
     pub fn get_memory_shared(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
-        self.get_memory_payload(key, |payload| Arc::clone(payload.shared()))
+        self.get_memory_payload(key, |payload| Some(Arc::clone(payload.shared())))
     }
 
     /// Read DRAM using an owning view. Slab slots remain live until the final view drops.
     pub fn get_memory_bytes(&self, key: &CacheKey) -> Option<bytes::Bytes> {
-        self.get_memory_payload(key, MemoryPayload::bytes)
+        self.get_memory_payload(key, |payload| Some(payload.bytes()))
     }
 
-    fn get_memory_payload<T: AsRef<[u8]>>(
+    /// Get a retained view of the complete DRAM chain.
+    pub fn get_memory_chain(&self, key: &CacheKey) -> Option<Arc<SlabAllocationChain>> {
+        self.get_memory_payload(key, |payload| payload.chain().cloned())
+    }
+
+    fn get_memory_payload<T>(
         &self,
         key: &CacheKey,
-        view: impl FnOnce(&MemoryPayload) -> T,
+        view: impl FnOnce(&MemoryPayload) -> Option<T>,
     ) -> Option<T> {
         self.emit_access_record(CacheAccessRecordKind::Get, key);
         let now_millis = CoarseClock::now_millis();
@@ -7468,7 +7513,10 @@ impl MultiLayerCache {
             if expired {
                 None
             } else if let Some(resident) = inner.memory.get(key) {
-                let value = view(&resident.value);
+                let Some(value) = view(&resident.value) else {
+                    inner.read_counters.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
                 inner
                     .read_counters
                     .memory_hits
@@ -7480,7 +7528,7 @@ impl MultiLayerCache {
                     1,
                     now_millis,
                 );
-                Some((value, outcome))
+                Some((value, outcome, resident.value.len()))
             } else {
                 inner.read_counters.misses.fetch_add(1, Ordering::Relaxed);
                 None
@@ -7500,7 +7548,7 @@ impl MultiLayerCache {
             return None;
         }
 
-        let (value, outcome) = probe?;
+        let (value, outcome, value_len) = probe?;
         match outcome {
             HitOutcome::Accounted => {}
             HitOutcome::NeedsAccessOrderRefresh => {
@@ -7510,7 +7558,7 @@ impl MultiLayerCache {
             HitOutcome::NeedsMetadata => {
                 let mut inner = self.inner.write().expect("cache lock poisoned");
                 if inner.memory.contains_key(key) {
-                    inner.record_hit(key, value.as_ref().len());
+                    inner.record_hit(key, value_len);
                 }
             }
         }
@@ -8798,9 +8846,8 @@ impl MultiLayerCache {
         }
         let victims: Vec<_> = inner.memory.iter()
             .filter(|(key, resident)| {
-                matches!(&resident.value, MemoryPayload::Slab(value)
-                    if value.allocation.belongs_to(arena)
-                        && draining.binary_search(&value.allocation.slab_index()).is_ok())
+                resident.value.allocations().any(|allocation| allocation.belongs_to(arena)
+                    && draining.binary_search(&allocation.slab_index()).is_ok())
                     && !inner.is_pinned(key)
             })
             .take(limit)
@@ -8810,7 +8857,7 @@ impl MultiLayerCache {
         let mut evicted = 0;
         for key in victims {
             let still_draining = inner.memory.get(key.as_ref()).is_some_and(|resident| {
-                matches!(&resident.value, MemoryPayload::Slab(value) if value.allocation.is_on_draining_slab())
+                resident.value.allocations().any(SlabAllocation::is_on_draining_slab)
             });
             if still_draining && inner.evict_memory_resident(&key, None, started) {
                 evicted += 1;
@@ -8852,6 +8899,44 @@ impl MultiLayerCache {
                 }
             })?;
         Ok(SlabRebalanceWorker { stop, thread: Some(thread) })
+    }
+
+    /// Admit a chain into a DRAM-only cache using the configured slab pool.
+    /// Every slot counts toward the DRAM budget. Ordinary byte reads return the
+    /// parent payload and owning byte views also retain the attached children.
+    pub fn put_memory_chain(&self, key: CacheKey, chain: SlabAllocationChain) -> Result<bool, CacheError> {
+        let started = Instant::now();
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        if !inner.started {
+            return Err(CacheError::Stopped);
+        }
+        if inner.pmem_capacity_bytes != 0 || inner.ssd_capacity_bytes != 0
+            || !inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
+                chain.pool == *pool && chain.parent().belongs_to(arena)
+            })
+        {
+            return Err(CacheError::InvalidConfig("chains require the configured slab pool in a DRAM-only cache".into()));
+        }
+        let slot_bytes = chain.total_slot_bytes();
+        if slot_bytes > inner.memory_capacity_bytes || !inner.retained_payload_admissible(&key, slot_bytes, None) {
+            return Ok(false);
+        }
+        inner.stats.puts += 1;
+        inner.record_metadata(
+            &key, CacheBlockKind::Other, extract_routing_slot(&key),
+            chain.as_ref().len(), 0, CacheAdmissionReason::MemoryOnly,
+        );
+        let chain = Arc::new(chain);
+        let bytes = bytes::Bytes::from_owner(ChainParentView(Arc::clone(&chain)));
+        let value = MemoryPayload::Chain(Box::new(ChainedMemoryPayload {
+            chain, bytes, slot_bytes, shared: std::sync::OnceLock::new(),
+        }));
+        let admitted = inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key);
+        inner.record_put_latency(started);
+        drop(inner);
+        self.drain_eviction_records();
+        self.emit_access_record(CacheAccessRecordKind::Put, &key);
+        Ok(admitted)
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
