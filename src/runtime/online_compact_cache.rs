@@ -7,7 +7,7 @@ use crate::{
     VariableCompactCache, VariableCompactError, VariableCompactSet,
 };
 use ahash::RandomState;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use std::hash::Hash;
 use std::num::{NonZeroU8, NonZeroUsize};
 use std::time::Duration;
@@ -15,13 +15,47 @@ use std::time::Duration;
 /// A compact cache that can resize through a shared reference.
 ///
 /// A key stays in the same shard across resizes. Resize serializes with other
-/// resizes and rebuilds one shard at a time. Requests to the shard being
-/// rebuilt wait, while other shards remain available. Bucket counts are per shard.
-/// Timed operations apply their wait limit separately to shard and bucket locks.
+/// resizes and rebuilds one shard at a time. Reads continue on the original
+/// shard until publication, and mutations to that shard wait for the rebuild.
+/// A promotion racing the rebuild may be lost. Bucket counts are per shard.
+/// Timed operations apply their wait limit separately to each lock.
 pub struct OnlineCompactCache<C> {
-    shards: Vec<RwLock<C>>,
+    shards: Vec<Shard<C>>,
     hash: RandomState,
     resize_lock: Mutex<()>,
+}
+
+struct Shard<C> {
+    table: RwLock<C>,
+    mutations: RwLock<()>,
+}
+
+impl<C> Shard<C> {
+    fn read(&self) -> RwLockReadGuard<'_, C> {
+        self.table.read()
+    }
+
+    fn timed_read(&self, timeout: Duration) -> Result<RwLockReadGuard<'_, C>, CompactLockTimeout> {
+        read_bucket(&self.table, timeout)
+    }
+
+    fn mutate<T>(&self, operation: impl FnOnce(&C) -> T) -> T {
+        let _permit = self.mutations.read();
+        operation(&self.read())
+    }
+
+    fn timed_mutate<T, E>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&C) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<CompactLockTimeout>,
+    {
+        let _permit = read_bucket(&self.mutations, timeout)?;
+        let table = self.timed_read(timeout)?;
+        operation(&table)
+    }
 }
 
 /// A fixed-size compact cache with per-shard online resize.
@@ -33,25 +67,38 @@ pub type OnlineVariableCompactCache<K> = OnlineCompactCache<VariableCompactCache
 impl<C> OnlineCompactCache<C> {
     fn with_shards(count: NonZeroUsize, mut create: impl FnMut() -> C) -> Self {
         Self {
-            shards: (0..count.get()).map(|_| RwLock::new(create())).collect(),
+            shards: (0..count.get())
+                .map(|_| Shard {
+                    table: RwLock::new(create()),
+                    mutations: RwLock::new(()),
+                })
+                .collect(),
             hash: RandomState::new(),
             resize_lock: Mutex::new(()),
         }
     }
 
-    fn shard(&self, key: &impl Hash) -> &RwLock<C> {
+    fn shard(&self, key: &impl Hash) -> &Shard<C> {
         let index = (self.hash.hash_one(key) % self.shards.len() as u64) as usize;
         &self.shards[index]
     }
 
-    fn resize_shards(&self, mut resize: impl FnMut(&mut C) -> CompactResize) -> CompactResize {
+    fn resize_shards(
+        &self,
+        mut resize: impl FnMut(&C) -> (Option<C>, CompactResize),
+    ) -> CompactResize {
         let _resize = self.resize_lock.lock();
         let mut total = CompactResize {
             retained: 0,
             evicted: 0,
         };
         for shard in &self.shards {
-            let outcome = resize(&mut shard.write());
+            let _pause_mutations = shard.mutations.write();
+            let (replacement, outcome) = resize(&shard.read());
+            if let Some(replacement) = replacement {
+                let old = std::mem::replace(&mut *shard.table.write(), replacement);
+                drop(old);
+            }
             total.retained += outcome.retained;
             total.evicted += outcome.evicted;
         }
@@ -68,12 +115,12 @@ impl<K: Copy + Eq + Hash, V: Copy> OnlineFixedCompactCache<K, V> {
     /// Resizes each shard and returns the sum of its migration counts.
     /// Concurrent mutations can change occupancy after an individual shard was counted.
     pub fn resize(&self, buckets_per_shard: NonZeroUsize) -> CompactResize {
-        self.resize_shards(|shard| shard.resize(buckets_per_shard))
+        self.resize_shards(|shard| shard.build_resized(buckets_per_shard))
     }
 
     /// Inserts or replaces a value.
     pub fn set(&self, key: K, value: V) -> FixedCompactSet<K, V> {
-        self.shard(&key).read().set(key, value)
+        self.shard(&key).mutate(|shard| shard.set(key, value))
     }
 
     /// Inserts or replaces a value with a wait limit per lock. Zero waits indefinitely.
@@ -83,7 +130,8 @@ impl<K: Copy + Eq + Hash, V: Copy> OnlineFixedCompactCache<K, V> {
         value: V,
         timeout: Duration,
     ) -> Result<FixedCompactSet<K, V>, CompactLockTimeout> {
-        read_bucket(self.shard(&key), timeout)?.set_with_timeout(key, value, timeout)
+        self.shard(&key)
+            .timed_mutate(timeout, |shard| shard.set_with_timeout(key, value, timeout))
     }
 
     /// Reads and promotes a value.
@@ -97,7 +145,9 @@ impl<K: Copy + Eq + Hash, V: Copy> OnlineFixedCompactCache<K, V> {
         key: &K,
         timeout: Duration,
     ) -> Result<Option<V>, CompactLockTimeout> {
-        read_bucket(self.shard(key), timeout)?.get_with_timeout(key, timeout)
+        self.shard(key)
+            .timed_read(timeout)?
+            .get_with_timeout(key, timeout)
     }
 
     /// Reads a value with a separate limit on the promotion wait.
@@ -118,12 +168,14 @@ impl<K: Copy + Eq + Hash, V: Copy> OnlineFixedCompactCache<K, V> {
         key: &K,
         timeout: Duration,
     ) -> Result<Option<V>, CompactLockTimeout> {
-        read_bucket(self.shard(key), timeout)?.peek_with_timeout(key, timeout)
+        self.shard(key)
+            .timed_read(timeout)?
+            .peek_with_timeout(key, timeout)
     }
 
     /// Removes a key and returns its value.
     pub fn remove(&self, key: &K) -> Option<V> {
-        self.shard(key).read().remove(key)
+        self.shard(key).mutate(|shard| shard.remove(key))
     }
 
     /// Removes a key with a wait limit per lock. Zero waits indefinitely.
@@ -132,14 +184,15 @@ impl<K: Copy + Eq + Hash, V: Copy> OnlineFixedCompactCache<K, V> {
         key: &K,
         timeout: Duration,
     ) -> Result<Option<V>, CompactLockTimeout> {
-        read_bucket(self.shard(key), timeout)?.remove_with_timeout(key, timeout)
+        self.shard(key)
+            .timed_mutate(timeout, |shard| shard.remove_with_timeout(key, timeout))
     }
 
     /// Filters entries. The filter must not call back into this cache.
     pub fn purge(&self, mut filter: impl FnMut(&K, &V) -> CompactPurge) -> bool {
         self.shards
             .iter()
-            .all(|shard| shard.read().purge(&mut filter))
+            .all(|shard| shard.mutate(|table| table.purge(&mut filter)))
     }
 }
 
@@ -158,12 +211,12 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
     /// Resizes each shard and returns the sum of its migration counts.
     /// Concurrent mutations can change occupancy after an individual shard was counted.
     pub fn resize(&self, buckets_per_shard: NonZeroUsize) -> CompactResize {
-        self.resize_shards(|shard| shard.resize(buckets_per_shard))
+        self.resize_shards(|shard| shard.build_resized(buckets_per_shard))
     }
 
     /// Inserts or replaces a value.
     pub fn set(&self, key: K, value: &[u8]) -> Result<VariableCompactSet, VariableCompactError> {
-        self.shard(&key).read().set(key, value)
+        self.shard(&key).mutate(|shard| shard.set(key, value))
     }
 
     /// Inserts or replaces a value with a wait limit per lock. Zero waits indefinitely.
@@ -173,7 +226,8 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
         value: &[u8],
         timeout: Duration,
     ) -> Result<VariableCompactSet, VariableCompactError> {
-        read_bucket(self.shard(&key), timeout)?.set_with_timeout(key, value, timeout)
+        self.shard(&key)
+            .timed_mutate(timeout, |shard| shard.set_with_timeout(key, value, timeout))
     }
 
     /// Copies and promotes a value.
@@ -192,7 +246,9 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
         output: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<usize>, VariableCompactError> {
-        read_bucket(self.shard(key), timeout)?.get_into_with_timeout(key, output, timeout)
+        self.shard(key)
+            .timed_read(timeout)?
+            .get_into_with_timeout(key, output, timeout)
     }
 
     /// Copies a value with a separate limit on the promotion wait.
@@ -223,7 +279,9 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
         output: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<usize>, VariableCompactError> {
-        read_bucket(self.shard(key), timeout)?.peek_into_with_timeout(key, output, timeout)
+        self.shard(key)
+            .timed_read(timeout)?
+            .peek_into_with_timeout(key, output, timeout)
     }
 
     /// Removes a value and optionally copies it out.
@@ -232,7 +290,7 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
         key: &K,
         output: Option<&mut [u8]>,
     ) -> Result<Option<usize>, VariableCompactError> {
-        self.shard(key).read().remove(key, output)
+        self.shard(key).mutate(|shard| shard.remove(key, output))
     }
 
     /// Removes a value with a wait limit per lock. Zero waits indefinitely.
@@ -242,14 +300,16 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
         output: Option<&mut [u8]>,
         timeout: Duration,
     ) -> Result<Option<usize>, VariableCompactError> {
-        read_bucket(self.shard(key), timeout)?.remove_with_timeout(key, output, timeout)
+        self.shard(key).timed_mutate(timeout, |shard| {
+            shard.remove_with_timeout(key, output, timeout)
+        })
     }
 
     /// Filters entries. The filter must not call back into this cache.
     pub fn purge(&self, mut filter: impl FnMut(&K, &[u8]) -> CompactPurge) -> bool {
         self.shards
             .iter()
-            .all(|shard| shard.read().purge(&mut filter))
+            .all(|shard| shard.mutate(|table| table.purge(&mut filter)))
     }
 }
 
@@ -261,6 +321,41 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn rebuild_serves_reads_from_same_shard_and_holds_mutations_until_publication() {
+        let cache = OnlineFixedCompactCache::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        cache.set(7, 41);
+        thread::scope(|scope| {
+            let (entered, ready) = mpsc::channel();
+            let (resume, released) = mpsc::channel();
+            let cache = &cache;
+            let resize = scope.spawn(move || {
+                cache.resize_shards(|shard| {
+                    let result = shard.build_resized(NonZeroUsize::new(2).unwrap());
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    result
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            let waiting = Duration::from_millis(20);
+            let read = cache.get_with_timeout(&7, waiting);
+            let write = cache.set_with_timeout(7, 42, waiting);
+            resume.send(()).unwrap();
+            assert_eq!(read, Ok(Some(41)));
+            assert_eq!(write, Err(CompactLockTimeout));
+            assert_eq!(
+                resize.join().unwrap(),
+                CompactResize {
+                    retained: 1,
+                    evicted: 0
+                }
+            );
+        });
+        assert_eq!(cache.set(7, 42), FixedCompactSet::Replaced(41));
+        assert_eq!(cache.peek(&7), Some(42));
+    }
+
+    #[test]
     fn timed_variable_read_can_expire_waiting_for_its_shard() {
         let cache = OnlineVariableCompactCache::new(
             NonZeroUsize::MIN,
@@ -268,7 +363,7 @@ mod tests {
             NonZeroU8::new(64).unwrap(),
         );
         cache.set(7, &[42]).unwrap();
-        let locked = cache.shard(&7).write();
+        let locked = cache.shard(&7).table.write();
         let mut output = [77];
         assert_eq!(
             cache.get_into_with_timeout(&7, &mut output, Duration::from_millis(2)),
