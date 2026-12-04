@@ -1819,15 +1819,49 @@ struct CacheWorkerWeak {
     pin_registry: Weak<CachePinRegistry>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ChainFills {
-    keys: Mutex<AHashMap<CacheKey, Arc<Mutex<()>>>>,
+    keys: Mutex<AHashMap<CacheKey, Arc<ChainFillState>>>,
+}
+
+impl std::fmt::Debug for ChainFills {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainFills").finish_non_exhaustive()
+    }
+}
+
+enum ChainReadTier {
+    Complete(Option<Arc<SlabAllocationChain>>),
+    Ssd,
+}
+
+#[derive(Default)]
+struct ChainFillState {
+    read: Mutex<Option<ChainSsdRead>>,
+}
+
+struct ChainSsdRead {
+    chain: Arc<SlabAllocationChain>,
+    arena: Arc<SlabArena>,
+    pool: usize,
+    epoch: u64,
+    deadline: u64,
+}
+
+impl ChainSsdRead {
+    fn is_current(&self, inner: &CacheInner, key: &CacheKey) -> bool {
+        (self.deadline == 0 || self.deadline > unix_epoch_millis())
+            && inner.ssd_probe_is_current_for(key, self.epoch)
+            && inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
+                Arc::ptr_eq(arena, &self.arena) && *pool == self.pool
+            })
+    }
 }
 
 struct ChainFill<'a> {
     fills: &'a ChainFills,
     key: &'a CacheKey,
-    turn: Arc<Mutex<()>>,
+    turn: Arc<ChainFillState>,
 }
 
 impl ChainFills {
@@ -1836,7 +1870,7 @@ impl ChainFills {
         let turn = if let Some(turn) = keys.get(key) {
             Arc::clone(turn)
         } else {
-            let turn = Arc::new(Mutex::new(()));
+            let turn = Arc::new(ChainFillState::default());
             keys.insert(key.clone(), Arc::clone(&turn));
             turn
         };
@@ -8965,6 +8999,7 @@ impl MultiLayerCache {
 
     /// Read a DRAM chain or reconstruct a spilled chain from SSD.
     /// An SSD read returns a detached view and leaves the record on SSD.
+    /// Overlapping reads can share one reconstructed view.
     pub fn get_chain(&self, key: &CacheKey) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
         self.read_chain(key, false)
     }
@@ -8974,50 +9009,33 @@ impl MultiLayerCache {
     /// A refill retains the unmodified SSD copy.
     /// Concurrent readers of the same key reuse a successfully published refill.
     pub fn get_chain_with_promotion(&self, key: &CacheKey) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
-        let coordinate = {
-            let inner = self.inner.read().expect("cache lock poisoned");
-            if !inner.started {
-                return Err(CacheError::Stopped);
-            }
-            if inner.entry_expired(key, CoarseClock::now_millis()) {
-                return Ok(None);
-            }
-            if let Some(resident) = inner.memory.get(key) {
-                return Ok(resident.value.chain().cloned());
-            }
-            if inner.pmem.contains_key(key) {
-                return Ok(None);
-            }
-            inner.ssd_refill_enabled() && inner.memory_capacity_bytes != 0
-        };
-        let result = if coordinate {
-            let fill = self.chain_fills.join(key);
-            let _turn = fill.turn.lock().expect("chain fill lock poisoned");
-            // Recheck the tiers after waiting. A successful leader publishes
-            // the chain before the next reader takes its turn.
-            self.read_chain(key, true)
-        } else {
-            self.read_chain(key, true)
-        };
+        let result = self.read_chain(key, true);
         self.drain_eviction_records();
         result
     }
 
     fn read_chain(&self, key: &CacheKey, promote: bool) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
+        {
+            let inner = self.inner.read().expect("cache lock poisoned");
+            if let ChainReadTier::Complete(result) = inner.chain_read_from_upper_tiers(key)? {
+                return Ok(result);
+            }
+        }
+        let fill = self.chain_fills.join(key);
+        let mut shared = fill.turn.read.lock().expect("chain fill lock poisoned");
         let (block, arena, pool, epoch) = {
             let inner = self.inner.read().expect("cache lock poisoned");
-            if !inner.started {
-                return Err(CacheError::Stopped);
+            if let ChainReadTier::Complete(result) = inner.chain_read_from_upper_tiers(key)? {
+                return Ok(result);
             }
-            if inner.entry_expired(key, CoarseClock::now_millis()) {
-                return Ok(None);
+            if let Some(read) = shared.as_ref().filter(|read| read.is_current(&inner, key)) {
+                drop(inner);
+                if promote {
+                    self.promote_chain_read(key, read);
+                }
+                return Ok(Some(Arc::clone(&read.chain)));
             }
-            if let Some(resident) = inner.memory.get(key) {
-                return Ok(resident.value.chain().cloned());
-            }
-            if inner.pmem.contains_key(key) {
-                return Ok(None);
-            }
+            *shared = None;
             let Some(block) = inner.read_ssd_block(key)? else { return Ok(None) };
             if !block.starts_with(CACHE_BLOCK_MAGIC) || block.get(9) != Some(&CACHE_CODEC_SLAB_CHAIN) {
                 return Ok(None);
@@ -9032,38 +9050,44 @@ impl MultiLayerCache {
         if block[10..18] != size.to_le_bytes() || block[18..26] != size.to_le_bytes() {
             return Err(CacheError::CorruptBlock("slab chain block length mismatch".into()));
         }
-        if header == CACHE_EXPIRY_HEADER_LEN {
-            let deadline = u64::from_le_bytes(block[CACHE_HEADER_LEN..header].try_into().unwrap());
-            if deadline != 0 && deadline <= unix_epoch_millis() {
-                return Ok(None);
-            }
+        let deadline = if header == CACHE_EXPIRY_HEADER_LEN {
+            u64::from_le_bytes(block[CACHE_HEADER_LEN..header].try_into().unwrap())
+        } else {
+            0
+        };
+        if deadline != 0 && deadline <= unix_epoch_millis() {
+            return Ok(None);
         }
         let (_, records) = parse_slab_chain_checkpoint(payload)?;
         let chain = Arc::new(arena.restore_chain_checkpoint(pool, records)?);
+        let read = ChainSsdRead { chain: Arc::clone(&chain), arena, pool, epoch, deadline };
         if promote {
-            let mut inner = self.inner.write().expect("cache lock poisoned");
-            if inner.started && inner.ssd_probe_is_current_for(key, epoch)
-                && !inner.entry_expired(key, CoarseClock::now_millis())
-                && !inner.memory.contains_key(key) && !inner.pmem.contains_key(key)
-                && inner.disk_index.contains_key(key)
-                && inner.memory_slab_pool.as_ref().is_some_and(|(current, current_pool)| {
-                    Arc::ptr_eq(current, &arena) && *current_pool == pool
-                })
+            self.promote_chain_read(key, &read);
+        }
+        *shared = Some(read);
+        Ok(Some(chain))
+    }
+
+    fn promote_chain_read(&self, key: &CacheKey, read: &ChainSsdRead) {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        if inner.started && read.is_current(&inner, key)
+            && !inner.entry_expired(key, CoarseClock::now_millis())
+            && !inner.memory.contains_key(key) && !inner.pmem.contains_key(key)
+            && inner.disk_index.contains_key(key)
+        {
+            let chain = &read.chain;
+            inner.record_hit(key, chain.parent().as_slice().len());
+            let charge = chain.total_slot_bytes();
+            if inner.ssd_refill_eligible(key) && charge <= inner.memory_capacity_bytes
+                && inner.retained_payload_admissible(key, charge, None)
             {
-                inner.record_hit(key, chain.parent().as_slice().len());
-                let charge = chain.total_slot_bytes();
-                if inner.ssd_refill_eligible(key) && charge <= inner.memory_capacity_bytes
-                    && inner.retained_payload_admissible(key, charge, None)
-                {
-                    let started = Instant::now();
-                    let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
-                        Arc::clone(&chain), std::sync::OnceLock::new(), true,
-                    )));
-                    inner.admit_memory_payload(key, payload, started);
-                }
+                let started = Instant::now();
+                let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
+                    Arc::clone(chain), std::sync::OnceLock::new(), true,
+                )));
+                inner.admit_memory_payload(key, payload, started);
             }
         }
-        Ok(Some(chain))
     }
 
     /// Return a versioned, checksummed checkpoint for this DRAM chain.
