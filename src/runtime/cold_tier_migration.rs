@@ -379,13 +379,29 @@ impl ShardedMultiLayerCache {
 #[cfg(test)]
 mod cold_tier_migration_tests {
     use super::*;
+    use std::sync::mpsc::{self, Receiver, SyncSender};
 
     #[derive(Debug, Default)]
-    struct ReclaimingStore(Mutex<AHashMap<String, Vec<u8>>>);
+    struct ReclaimingStore(
+        Mutex<AHashMap<String, Vec<u8>>>,
+        Mutex<Option<PausedRead>>,
+    );
+
+    #[derive(Debug)]
+    struct PausedRead {
+        entered: SyncSender<()>,
+        resume: Receiver<()>,
+    }
 
     impl SsdBlockStore for ReclaimingStore {
         fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
-            self.0.lock().unwrap().get(key).cloned().ok_or(CacheError::NotFound)
+            let result = self.0.lock().unwrap().get(key).cloned().ok_or(CacheError::NotFound);
+            let pause = self.1.lock().unwrap().take();
+            if let Some(pause) = pause {
+                let _ = pause.entered.send(());
+                let _ = pause.resume.recv();
+            }
+            result
         }
 
         fn supports_borrowed_batches(&self) -> bool {
@@ -428,6 +444,45 @@ mod cold_tier_migration_tests {
         fn visit(&self, _: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn external_chain_read_rechecks_removal_after_unlocked_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ReclaimingStore::default());
+        let cache = MultiLayerCache::try_with_ssd_store(
+            CacheOptions::new(256, 0, 4096).with_ssd_paths([dir.path().to_path_buf()]),
+            store.clone(),
+        ).unwrap();
+        let slab_bytes = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(slab_bytes));
+        let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+        let pool = arena.add_pool("chain", slab_bytes, classes).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let key = CacheKey::string(0, "remove-during-chain-read");
+        let chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
+        assert!(cache.put_spillable_memory_chain(key.clone(), chain).unwrap());
+        cache.set_capacity_for_tier(CacheTier::Memory, 0);
+        cache.set_capacity_for_tier(CacheTier::Memory, 256);
+        assert!(cache.inner.read().unwrap().disk_index.contains_key(&key));
+        let (entered, wait_for_read) = mpsc::sync_channel(1);
+        let (resume, wait_for_resume) = mpsc::channel();
+        *store.1.lock().unwrap() = Some(PausedRead { entered, resume: wait_for_resume });
+
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| cache.get_chain_with_promotion(&key).unwrap());
+            if wait_for_read.recv_timeout(Duration::from_secs(5)).is_err()
+                || cache.inner.try_write().is_err()
+            {
+                drop(resume);
+                panic!("SSD read did not release the cache lock");
+            }
+            let removed = cache.remove(&key);
+            resume.send(()).unwrap();
+            removed.unwrap();
+            assert!(reader.join().unwrap().is_none());
+        });
+        assert!(cache.get_memory_chain(&key).is_none());
     }
 
     #[test]
