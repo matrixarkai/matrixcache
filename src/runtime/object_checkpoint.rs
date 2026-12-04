@@ -215,13 +215,11 @@ impl<T> ObjectCache<T> {
         let mut count = 0;
         let mut charged = 0;
         while !body.is_empty() {
-            let key = CacheKey {
-                shard_id: read_u64(&mut body)?,
-                record_key: Arc::from(read_string(&mut body)?),
-                namespace: Cow::Owned(read_string(&mut body)?.to_owned()),
-                selector: Cow::Owned(read_string(&mut body)?.to_owned()),
-            };
-            if !seen.insert(key.clone()) {
+            let shard_id = read_u64(&mut body)?;
+            let record_key = read_string(&mut body)?;
+            let namespace = read_string(&mut body)?;
+            let selector = read_string(&mut body)?;
+            if !seen.insert((shard_id, record_key, namespace, selector)) {
                 return Err(invalid());
             }
             let bytes = usize::try_from(read_u64(&mut body)?)
@@ -243,6 +241,12 @@ impl<T> ObjectCache<T> {
                 return Err(CacheError::CapacityExceeded);
             }
             charged += bytes.get();
+            let key = CacheKey {
+                shard_id,
+                record_key: Arc::from(record_key),
+                namespace: Cow::Owned(namespace.to_owned()),
+                selector: Cow::Owned(selector.to_owned()),
+            };
             cache
                 .insert(key, Arc::new(object), bytes, ttl)
                 .map_err(|(reason, _)| CacheError::InvalidConfig(reason.to_string()))?;
@@ -604,6 +608,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(restored.stats().entries, 0);
+    }
+
+    #[test]
+    fn checkpoint_rejects_duplicate_keys_even_when_expired() {
+        let mut checkpoint = MAGIC.to_vec();
+        for deadline in [1_u64, 0] {
+            checkpoint.extend_from_slice(&3_u64.to_le_bytes());
+            write_field(&mut checkpoint, b"record").unwrap();
+            write_field(&mut checkpoint, b"namespace").unwrap();
+            write_field(&mut checkpoint, b"selector").unwrap();
+            checkpoint.extend_from_slice(&1_u64.to_le_bytes());
+            checkpoint.extend_from_slice(&deadline.to_le_bytes());
+            write_field(&mut checkpoint, b"x").unwrap();
+        }
+        append_checksum(&mut checkpoint);
+
+        let result: Result<ObjectCache<String>, _> = ObjectCache::from_checkpoint(nz(2), nz(2), &checkpoint, |_| {
+            panic!("duplicate or expired object should not be decoded")
+        });
+        assert!(matches!(result, Err(CacheError::CorruptBlock(_))));
     }
 
     #[test]
