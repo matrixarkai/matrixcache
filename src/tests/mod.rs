@@ -15898,6 +15898,7 @@ mod tests {
     fn dram_budget_charges_slab_padding_and_heap_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(144, dir.path());
+        cache.set_replacement_policy_for_tier(CacheTier::Memory, CacheReplacementPolicy::Lru);
         let capacity = SlabSizeClasses::SLAB_BYTES;
         let arena = Arc::new(SlabArena::new(capacity));
         let classes = SlabSizeClasses::generate(72, capacity, 1.25, false).unwrap();
