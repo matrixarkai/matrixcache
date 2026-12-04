@@ -2015,6 +2015,14 @@ struct ChainedMemoryPayload {
     shared: std::sync::OnceLock<Arc<[u8]>>,
 }
 
+impl ChainedMemoryPayload {
+    fn new(chain: Arc<SlabAllocationChain>, shared: std::sync::OnceLock<Arc<[u8]>>) -> Self {
+        let slot_bytes = chain.total_slot_bytes();
+        let bytes = bytes::Bytes::from_owner(ChainParentView(Arc::clone(&chain)));
+        Self { chain, bytes, slot_bytes, shared }
+    }
+}
+
 struct ChainParentView(Arc<SlabAllocationChain>);
 
 impl AsRef<[u8]> for ChainParentView {
@@ -8924,17 +8932,62 @@ impl MultiLayerCache {
             &key, CacheBlockKind::Other, extract_routing_slot(&key),
             chain.as_ref().len(), 0, CacheAdmissionReason::MemoryOnly,
         );
-        let chain = Arc::new(chain);
-        let bytes = bytes::Bytes::from_owner(ChainParentView(Arc::clone(&chain)));
-        let value = MemoryPayload::Chain(Box::new(ChainedMemoryPayload {
-            chain, bytes, slot_bytes, shared: std::sync::OnceLock::new(),
-        }));
+        let value = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
+            Arc::new(chain), std::sync::OnceLock::new(),
+        )));
         let admitted = inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key);
         inner.record_put_latency(started);
         drop(inner);
         self.drain_eviction_records();
         self.emit_access_record(CacheAccessRecordKind::Put, &key);
         Ok(admitted)
+    }
+
+    /// Edit the current, unexpired DRAM chain without changing its parent or TTL.
+    /// The unchanged slots are shared with older views. An edit that would
+    /// grow the resident charge past the DRAM budget fails without evicting.
+    /// Returns the new chain and any child detached by the edit.
+    pub fn edit_memory_chain_if_current(
+        &self,
+        key: &CacheKey,
+        expected: &Arc<SlabAllocationChain>,
+        edit: SlabChainEdit<'_>,
+    ) -> Result<(Arc<SlabAllocationChain>, Option<SlabAllocation>), CacheError> {
+        let mut inner = self.inner.write().expect("cache lock poisoned");
+        if !inner.started {
+            return Err(CacheError::Stopped);
+        }
+        if inner.entry_expired(key, CoarseClock::now_millis()) {
+            return Err(CacheError::NotFound);
+        }
+        let resident = inner.memory.get(key).ok_or(CacheError::NotFound)?;
+        let MemoryPayload::Chain(current) = &resident.value else {
+            return Err(CacheError::ReplaceMismatch);
+        };
+        if !Arc::ptr_eq(&current.chain, expected) {
+            return Err(CacheError::ReplaceMismatch);
+        }
+        if !inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
+            expected.pool == *pool && expected.parent().belongs_to(arena)
+        }) {
+            return Err(CacheError::InvalidConfig("chain is outside the configured DRAM slab pool".into()));
+        }
+
+        let (next, detached) = expected.edited(edit)?;
+        let next_bytes = next.total_slot_bytes();
+        if next_bytes > current.slot_bytes
+            && inner.charged_memory_bytes().saturating_add(next_bytes - current.slot_bytes) > inner.memory_capacity_bytes
+        {
+            return Err(CacheError::CapacityExceeded);
+        }
+        let next = Arc::new(next);
+        let shared = current.shared.clone();
+        let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(Arc::clone(&next), shared)));
+        let old_padding = resident.value.slot_padding_bytes();
+        inner.memory_slot_padding_bytes = inner.memory_slot_padding_bytes - old_padding + payload.slot_padding_bytes();
+        inner.note_ssd_probe_mutation(key);
+        inner.memory.get_mut(key).expect("resident validated").value = payload;
+        Ok((next, detached))
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {

@@ -15931,6 +15931,58 @@ mod tests {
     }
 
     #[test]
+    fn keyed_slab_chain_edits_are_guarded_and_keep_older_views() {
+        let cache = MultiLayerCache::with_options(CacheOptions::new(216, 0, 0));
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let pool = arena.add_pool("chains", capacity, SlabSizeClasses::from_sizes([72]).unwrap()).unwrap();
+        cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+        let key = CacheKey::string(0, "chain");
+        let mut root = arena.allocate_chain(pool, 64, b"parent").unwrap();
+        let child = root.allocate_child(64, b"old").unwrap();
+        root.push(child).unwrap();
+        cache.set_default_ttl(Duration::from_secs(60));
+        assert!(cache.put_memory_chain(key.clone(), root).unwrap());
+        let before_ttl = cache.remaining_ttl(&key).unwrap().unwrap();
+        let original = cache.get_memory_chain(&key).unwrap();
+        let parent = cache.get_memory_shared(&key).unwrap();
+        let push = |payload| cache.edit_memory_chain_if_current(
+            &key, &original, SlabChainEdit::Push { required_bytes: 64, payload },
+        );
+        let (left, right) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| push(b"left"));
+            let second = scope.spawn(|| push(b"right"));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert!(matches!((&left, &right), (Ok(_), Err(CacheError::ReplaceMismatch))
+            | (Err(CacheError::ReplaceMismatch), Ok(_))));
+        let (current, _) = left.or(right).unwrap();
+        assert_eq!(cache.charged_dram_bytes(), 216);
+        assert_eq!(original.children().len(), 1);
+        assert_eq!(current.children().len(), 2);
+        assert!(Arc::ptr_eq(&parent, &cache.get_memory_shared(&key).unwrap()));
+        assert!(cache.remaining_ttl(&key).unwrap().unwrap() <= before_ttl);
+        assert!(matches!(cache.edit_memory_chain_if_current(
+            &key, &current, SlabChainEdit::Push { required_bytes: 64, payload: b"over budget" },
+        ), Err(CacheError::CapacityExceeded)));
+        assert!(Arc::ptr_eq(&current, &cache.get_memory_chain(&key).unwrap()));
+
+        let pointer = current.children().next().unwrap().as_slice().as_ptr();
+        let (replaced, detached) = cache.edit_memory_chain_if_current(
+            &key, &current, SlabChainEdit::Replace { position: 0, required_bytes: 64, payload: b"new" },
+        ).unwrap();
+        assert_eq!(detached.unwrap().as_slice().as_ptr(), pointer);
+        assert_eq!(replaced.children().next().unwrap().as_slice(), b"new");
+        assert_eq!(current.children().next().unwrap().as_slice().as_ptr(), pointer);
+        let (popped, detached) = cache.edit_memory_chain_if_current(&key, &replaced, SlabChainEdit::Pop).unwrap();
+        assert_eq!(detached.unwrap().as_slice(), b"new");
+        assert_eq!(popped.children().len(), 1);
+        assert_eq!(cache.charged_dram_bytes(), 144);
+        cache.remove(&key).unwrap();
+        assert!(matches!(cache.edit_memory_chain_if_current(&key, &popped, SlabChainEdit::Pop), Err(CacheError::NotFound)));
+    }
+
+    #[test]
     fn keyed_slab_chain_survives_eviction_through_owning_parent_views() {
         let cache = MultiLayerCache::with_options(CacheOptions::new(144, 0, 0));
         cache.set_replacement_policy_for_tier(CacheTier::Memory, CacheReplacementPolicy::Lru);
