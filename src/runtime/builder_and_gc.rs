@@ -2244,23 +2244,25 @@ impl CacheInner {
         //
         // The manifest delete is what stops a restart bringing it back as
         // well: recovery reads the manifest, not the metadata.
-        if notifying && departing.is_none() {
-            // Reads nothing unless a handler is registered.
-            let value = self.read_ssd_value_for_eviction(key);
-            if !value.is_empty() {
-                departing = Some((CacheTier::Ssd, value));
+        if self.has_ssd_delete_target() {
+            if notifying && departing.is_none() {
+                // Reads nothing unless a handler is registered.
+                let value = self.read_ssd_value_for_eviction(key);
+                if !value.is_empty() {
+                    departing = Some((CacheTier::Ssd, value));
+                }
             }
-        }
-        if let Some(block_len) = self.remove_disk_index(key) {
-            self.ssd_bytes = self.ssd_bytes.saturating_sub(block_len);
-            self.stats.disk_bytes = self.ssd_bytes;
-        }
-        self.disk_order.remove(key);
-        if self.delete_ssd_block(key).is_err()
-            || self.append_disk_manifest_delete(key).is_err()
-        {
-            self.stats.expired_delete_failures =
-                self.stats.expired_delete_failures.saturating_add(1);
+            if let Some(block_len) = self.remove_disk_index(key) {
+                self.ssd_bytes = self.ssd_bytes.saturating_sub(block_len);
+                self.stats.disk_bytes = self.ssd_bytes;
+            }
+            self.disk_order.remove(key);
+            if self.delete_ssd_block(key).is_err()
+                || self.append_disk_manifest_delete(key).is_err()
+            {
+                self.stats.expired_delete_failures =
+                    self.stats.expired_delete_failures.saturating_add(1);
+            }
         }
         self.forget_metadata_of(key);
         self.forget_expiry(key);
@@ -4319,8 +4321,14 @@ impl CacheInner {
             .unwrap_or_default()
     }
 
+    fn has_ssd_delete_target(&self) -> bool {
+        // A private path has no prior entries, and an SSD store stays enabled
+        // once it has been instantiated, even if its capacity drops to zero.
+        !self.private_ssd_path || !matches!(self.ssd_store, SsdTierStore::Disabled { .. })
+    }
+
     fn invalidate_key_locked(&mut self, key: &CacheKey, remove_disk: bool) {
-        let disk_key = if remove_disk { Some(key.clone()) } else { None };
+        let disk_key = if remove_disk && self.has_ssd_delete_target() { Some(key.clone()) } else { None };
         self.invalidate_keys_locked(
             std::slice::from_ref(key),
             remove_disk,
@@ -4337,6 +4345,7 @@ impl CacheInner {
         if keys.is_empty() {
             return;
         }
+        let remove_ssd = remove_disk && self.has_ssd_delete_target();
         let mut disk_keys = Vec::new();
         for key in keys {
             let mut removed_pinned_bytes = 0usize;
@@ -4345,7 +4354,7 @@ impl CacheInner {
                 self.memory_bytes = self.memory_bytes.saturating_sub(value.len());
             }
             self.remove_memory_order_key(key);
-            if remove_disk {
+            if remove_ssd {
                 let disk_bytes = self.remove_disk_index(key).unwrap_or_default();
                 removed_pinned_bytes = removed_pinned_bytes.max(
                     disk_bytes
@@ -4375,7 +4384,7 @@ impl CacheInner {
                 .record_removed_bytes_if_pinned(key, removed_pinned_bytes);
             self.stats.invalidations += 1;
         }
-        if remove_disk {
+        if remove_ssd {
             // Each key leaves the order by its own handle, as at every other site that drops a
             // disk entry. `retain` walked the whole list to find them, so one invalidation cost
             // as much as the number of entries on disk, however few keys it named.
