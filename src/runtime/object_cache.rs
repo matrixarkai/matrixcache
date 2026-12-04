@@ -262,6 +262,30 @@ impl<T> State<T> {
         entry.object
     }
 
+    fn evictions_to_fit(
+        &self,
+        max_entries: usize,
+        max_bytes: usize,
+        eviction_limit: usize,
+    ) -> Option<usize> {
+        if max_entries == 0 || max_bytes == 0 {
+            return None;
+        }
+        let mut bytes = self.bytes;
+        let entries = self.entries.len();
+        if entries <= max_entries && bytes <= max_bytes {
+            return Some(0);
+        }
+        for (index, key) in self.order.iter().take(eviction_limit).enumerate() {
+            bytes -= self.entries.get(key).expect("ordered object").bytes;
+            let removed = index + 1;
+            if entries - removed <= max_entries && bytes <= max_bytes {
+                return Some(removed);
+            }
+        }
+        None
+    }
+
     fn set_limits(
         &mut self,
         max_entries: NonZeroUsize,
@@ -777,6 +801,18 @@ impl<T> ShardedObjectCache<T> {
         entries: NonZeroUsize,
         bytes: NonZeroUsize,
     ) -> Result<Option<(usize, usize)>, CacheError> {
+        self.rebalance_shard_capacity_inner(admission_evictions, entries, bytes, 0, 1, 1)
+    }
+
+    fn rebalance_shard_capacity_inner(
+        &self,
+        admission_evictions: &[u64],
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+        donor_eviction_limit: usize,
+        min_donor_entries: usize,
+        min_donor_bytes: usize,
+    ) -> Result<Option<(usize, usize)>, CacheError> {
         if admission_evictions.len() != self.shards.len() {
             return Err(CacheError::InvalidConfig(
                 "expected one admission delta per shard".into(),
@@ -793,26 +829,59 @@ impl<T> ShardedObjectCache<T> {
         };
         let entries = entries.get();
         let bytes = bytes.get();
+        let mut discarded = SmallVec::new();
         let mut states = self.lock_shards();
         let donor = states
             .iter()
             .enumerate()
             .filter(|(index, _)| admission_evictions[*index] == 0)
             .filter_map(|(index, state)| {
-                let spare_entries = state.max_entries - state.entries.len().max(1);
-                let spare_bytes = state.max_bytes - state.bytes.max(1);
+                let spare_entries = state
+                    .max_entries
+                    .saturating_sub(state.entries.len().max(min_donor_entries));
+                let spare_bytes = state
+                    .max_bytes
+                    .saturating_sub(state.bytes.max(min_donor_bytes));
                 let quanta = (spare_entries / entries).min(spare_bytes / bytes);
                 (quanta > 0).then_some((index, quanta))
             })
             .max_by_key(|(_, quanta)| *quanta)
             .map(|(index, _)| index);
+        let donor = donor.or_else(|| {
+            if donor_eviction_limit == 0 {
+                return None;
+            }
+            states
+                .iter()
+                .enumerate()
+                .filter_map(|(index, state)| {
+                    let pressure_gap =
+                        admission_evictions[recipient].saturating_sub(admission_evictions[index]);
+                    if pressure_gap == 0 {
+                        return None;
+                    }
+                    let entries = state.max_entries.checked_sub(entries)?;
+                    let bytes = state.max_bytes.checked_sub(bytes)?;
+                    if entries < min_donor_entries || bytes < min_donor_bytes {
+                        return None;
+                    }
+                    let evictions = state.evictions_to_fit(entries, bytes, donor_eviction_limit)?;
+                    (pressure_gap > evictions as u64).then_some((index, evictions))
+                })
+                .min_by_key(|(index, evictions)| (admission_evictions[*index], *evictions))
+                .map(|(index, _)| index)
+        });
         let Some(donor) = donor else {
             return Ok(None);
         };
-        states[donor].max_entries -= entries;
-        states[donor].max_bytes -= bytes;
+        let donor_entries = NonZeroUsize::new(states[donor].max_entries - entries)
+            .expect("positive donor entry limit");
+        let donor_bytes =
+            NonZeroUsize::new(states[donor].max_bytes - bytes).expect("positive donor byte limit");
         states[recipient].max_entries += entries;
         states[recipient].max_bytes += bytes;
+        states[donor].set_limits(donor_entries, donor_bytes, &mut discarded);
+        drop(states);
         Ok(Some((donor, recipient)))
     }
 
@@ -825,6 +894,49 @@ impl<T> ShardedObjectCache<T> {
         interval: Duration,
         entries: NonZeroUsize,
         bytes: NonZeroUsize,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.start_shard_balance_worker_inner(interval, entries, bytes, 0, 1, 1)
+    }
+
+    /// Starts a balance worker that may reclaim capacity from full donor shards.
+    ///
+    /// Spare capacity is preferred. A full donor is used only when its recent
+    /// eviction count is lower than the recipient's by more than the donor
+    /// entries that would be evicted. The cap applies to each tick.
+    /// All transfers respect the supplied donor entry and byte floors.
+    pub fn start_shard_balance_worker_with_evictions(
+        self: &Arc<Self>,
+        interval: Duration,
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+        donor_eviction_limit: NonZeroUsize,
+        min_donor_entries: NonZeroUsize,
+        min_donor_bytes: NonZeroUsize,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.start_shard_balance_worker_inner(
+            interval,
+            entries,
+            bytes,
+            donor_eviction_limit.get(),
+            min_donor_entries.get(),
+            min_donor_bytes.get(),
+        )
+    }
+
+    fn start_shard_balance_worker_inner(
+        self: &Arc<Self>,
+        interval: Duration,
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+        donor_eviction_limit: usize,
+        min_donor_entries: usize,
+        min_donor_bytes: usize,
     ) -> Result<ObjectCacheMemoryWorker, CacheError>
     where
         T: Send + Sync + 'static,
@@ -849,7 +961,14 @@ impl<T> ShardedObjectCache<T> {
             }
             if !stop.load(Ordering::Acquire) {
                 cache
-                    .rebalance_shard_capacity(&deltas, entries, bytes)
+                    .rebalance_shard_capacity_inner(
+                        &deltas,
+                        entries,
+                        bytes,
+                        donor_eviction_limit,
+                        min_donor_entries,
+                        min_donor_bytes,
+                    )
                     .expect("shard count stays fixed");
             }
         })
@@ -1202,6 +1321,56 @@ mod tests {
         assert_eq!((donor.max_entries, donor.max_bytes), (2, 8));
         assert_eq!(*cache.inspect(&keys[1][0]).unwrap(), 8);
         assert_eq!(donor.admission_evictions, 0);
+    }
+
+    #[test]
+    fn donor_reclaim_respects_eviction_cap_and_pressure_gap() {
+        let cache = ShardedObjectCache::new(nz(2), nz(6), nz(24)).unwrap();
+        let keys: [Vec<_>; 2] = std::array::from_fn(|index| {
+            (0..)
+                .map(|n| key(&n.to_string()))
+                .filter(|key| cache.shard_index_for_key(key) == index)
+                .take(3)
+                .collect()
+        });
+        for key in keys.iter().flatten() {
+            cache.insert(key.clone(), Arc::new(7), nz(4), None).unwrap();
+        }
+        let held = cache.inspect(&keys[1][0]).unwrap();
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[10, 0], nz(1), nz(8), 1, 1, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[3, 1], nz(1), nz(8), 2, 1, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[4, 1], nz(1), nz(8), 2, 3, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[4, 1], nz(1), nz(8), 2, 1, 5)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[4, 1], nz(1), nz(8), 2, 1, 1)
+                .unwrap(),
+            Some((1, 0))
+        );
+        assert_eq!(cache.shard_stats(1).unwrap().resident.entries, 1);
+        assert_eq!(cache.shard_stats(1).unwrap().admission_evictions, 0);
+        assert!(cache.inspect(&keys[1][0]).is_none());
+        assert_eq!(*held, 7);
     }
 
     #[test]
