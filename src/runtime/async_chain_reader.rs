@@ -3,6 +3,7 @@
 
 use crate::storage_completion::{self, CompletionReceiver, CompletionSender};
 use crate::{CacheError, CacheKey, ChainReadTier, MultiLayerCache, SlabAllocationChain};
+use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -13,6 +14,7 @@ use std::thread::{self, JoinHandle};
 type ChainView = Option<Arc<SlabAllocationChain>>;
 type ChainResult = Result<ChainView, CacheError>;
 type ChainRequest = (CacheKey, bool);
+type ChainWaiters = SmallVec<[CompletionSender<ChainView>; 1]>;
 
 /// A typed chain read that can be awaited or waited on from a blocking caller.
 /// Dropping the completion does not cancel an accepted read.
@@ -49,7 +51,7 @@ impl Future for ChainReadCompletion {
 
 #[derive(Default)]
 struct PendingReads {
-    by_request: HashMap<ChainRequest, Vec<CompletionSender<ChainView>>>,
+    by_request: HashMap<ChainRequest, ChainWaiters>,
     count: usize,
 }
 
@@ -145,7 +147,7 @@ impl AsyncChainReader {
                     mpsc::TrySendError::Full(_) => CacheError::CapacityExceeded,
                     mpsc::TrySendError::Disconnected(_) => CacheError::Stopped,
                 })?;
-            pending.by_request.insert(request, vec![complete]);
+            pending.by_request.insert(request, smallvec![complete]);
         }
         pending.count += 1;
         Ok(ChainReadCompletion {
