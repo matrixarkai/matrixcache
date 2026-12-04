@@ -16013,20 +16013,41 @@ mod tests {
             assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl <= remaining));
             assert!(!cache.inner.read().unwrap().disk_index.contains_key(&key));
             cache.set_capacity_for_tier(CacheTier::Memory, 0);
+            let old_ssd = cache.get_chain(&key).unwrap().unwrap();
+            let rejected = arena.allocate_chain(pool, 64, b"rejected").unwrap();
+            assert!(!cache.put_or_replace_spillable_memory_chain(key.clone(), rejected).unwrap());
+            assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"replacement");
+            cache.set_capacity_for_tier(CacheTier::Memory, 256);
+            let mut upserted = arena.allocate_chain(pool, 64, b"upserted").unwrap();
+            let child = upserted.allocate_child(64, b"upsert child").unwrap();
+            upserted.push(child).unwrap();
+            assert!(cache.put_or_replace_spillable_memory_chain(key.clone(), upserted).unwrap());
+            assert_eq!(cache.get_memory_shared(&key).unwrap().as_ref(), b"upserted");
+            assert_eq!(old_ssd.parent().as_slice(), b"replacement");
+            assert!(!cache.inner.read().unwrap().disk_index.contains_key(&key));
+            let resident = cache.get_memory_chain(&key).unwrap();
+            let mut latest = arena.allocate_chain(pool, 64, b"latest").unwrap();
+            let child = latest.allocate_child(64, b"upsert child").unwrap();
+            latest.push(child).unwrap();
+            assert!(cache.put_or_replace_spillable_memory_chain(key.clone(), latest).unwrap());
+            assert_eq!(cache.get_memory_shared(&key).unwrap().as_ref(), b"latest");
+            assert_eq!(resident.parent().as_slice(), b"upserted");
+            assert_eq!(cache.inner.read().unwrap().memory_bytes, b"latest".len());
+            cache.set_capacity_for_tier(CacheTier::Memory, 0);
         }
         let (cache, _, _) = open();
         cache.recover_disk_index().unwrap();
         let restored = cache.get_chain(&key).unwrap().unwrap();
-        assert_eq!(restored.children().map(SlabAllocation::as_slice).collect::<Vec<_>>(), [b"new child".as_slice()]);
+        assert_eq!(restored.children().map(SlabAllocation::as_slice).collect::<Vec<_>>(), [b"upsert child".as_slice()]);
         assert!(cache.get_memory_chain(&key).is_none());
         assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO && ttl <= Duration::from_secs(60)));
         let overlap = cache.chain_fills.join(&key);
         let before_remove = cache.get_chain(&key).unwrap().unwrap();
         cache.remove(&key).unwrap();
         assert!(cache.get_chain(&key).unwrap().is_none());
-        assert_eq!(before_remove.parent().as_slice(), b"replacement");
+        assert_eq!(before_remove.parent().as_slice(), b"latest");
         drop(overlap);
-        assert_eq!(restored.parent().as_slice(), b"replacement");
+        assert_eq!(restored.parent().as_slice(), b"latest");
     }
 
     #[test]
