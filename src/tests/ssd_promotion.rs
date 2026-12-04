@@ -185,6 +185,31 @@ fn ssd_refill_into_spare_memory_preserves_pending_probes() {
     assert!(!inner.ssd_probe_is_current(epoch));
 }
 
+#[test]
+fn owned_ssd_refill_copies_into_slab_only_for_current_probe() {
+    let (_dir, cache) = cache();
+    let capacity = SlabSizeClasses::SLAB_BYTES;
+    let arena = Arc::new(SlabArena::new(capacity));
+    let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+    let pool = arena.add_pool("dram", capacity, classes).unwrap();
+    cache.set_memory_slab_pool(arena, pool).unwrap();
+    let key = CacheKey::string(0, "slab");
+    let value = PointSsdValue::Owned(bytes::Bytes::from_static(b"device"));
+    let mut inner = cache.inner.write().unwrap();
+    let stale_epoch = inner.ssd_batch_probe_epoch(&[&key]);
+    inner.note_ssd_probe_mutation(&key);
+    assert!(cache.refill_ssd_view_or_defer(&mut inner, &key, &value, stale_epoch));
+    assert!(!inner.memory.contains_key(&key));
+
+    let epoch = inner.ssd_batch_probe_epoch(&[&key]);
+    assert!(cache.refill_ssd_view_or_defer(&mut inner, &key, &value, epoch));
+    let MemoryPayload::Slab(payload) = &inner.memory[&key].value else {
+        panic!("expected a slab-backed refill");
+    };
+    assert_eq!(&payload.bytes[..], b"device");
+    assert!(payload.shared.get().is_none());
+}
+
 // rust-internal: capacity pressure must retain conservative invalidation.
 #[test]
 fn ssd_refill_with_eviction_invalidates_pending_probes() {

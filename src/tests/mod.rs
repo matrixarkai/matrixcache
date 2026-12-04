@@ -21033,7 +21033,7 @@ mod tests {
             "the PMEM tier must accept the write"
         );
         assert!(
-            inner.refill_from_ssd_shared(&key, std::sync::Arc::clone(&value)),
+            inner.refill_from_ssd_value(&key, IncomingCacheValue::Shared(Arc::clone(&value))),
             "a refill must be accepted too"
         );
 
