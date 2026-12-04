@@ -3011,6 +3011,11 @@ impl CacheInner {
         }
         let value = self.slab_memory_payload(value.as_ref())
             .unwrap_or_else(|| MemoryPayload::Heap(value.share()));
+        self.admit_memory_payload(key, value, eviction_started)
+    }
+
+    fn admit_memory_payload(&mut self, key: &CacheKey, value: MemoryPayload, eviction_started: Instant) -> bool {
+        let value_len = value.len();
         let charge = value_len + value.slot_padding_bytes();
         if self.memory_tiny_lfu.is_some() && !self.memory.contains_key(key) {
             // CacheLib makes room for a new item before linking it into Tiny.
@@ -3280,7 +3285,7 @@ impl CacheInner {
     }
 
     fn demote_memory_victim(&mut self, key: &CacheKey, value: &MemoryPayload) -> bool {
-        if !self.eviction_handler_enabled || !self.demotion_is_worthwhile(key) {
+        if value.chain().is_some() || !self.eviction_handler_enabled || !self.demotion_is_worthwhile(key) {
             return false;
         }
         if matches!(

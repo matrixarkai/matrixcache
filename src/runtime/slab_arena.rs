@@ -188,6 +188,12 @@ impl SlabAllocationChain {
     }
 }
 
+impl AsRef<[u8]> for SlabAllocationChain {
+    fn as_ref(&self) -> &[u8] {
+        self.parent.as_slice()
+    }
+}
+
 struct SlabSlot {
     state: Arc<Mutex<SlabArenaState>>,
     allocation: OwnedSlabSlot,
