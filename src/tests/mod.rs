@@ -24801,17 +24801,28 @@ mod tests {
     fn failed_writeback_drain_keeps_jobs_and_newer_values() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::with_options(
-            CacheOptions::new(64, 0, 4096).with_ssd_paths([dir.path().join("ssd")]),
+            CacheOptions::new(256, 0, 4096).with_ssd_paths([dir.path().join("ssd")]),
         );
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+        let pool = arena.add_pool("writeback-retry", capacity, classes).unwrap();
+        cache.set_memory_slab_pool(arena, pool).unwrap();
         let first = CacheKey::string(9, "retry-first");
         let second = CacheKey::string(9, "retry-second");
-        cache.enqueue_async_writeback(first.clone(), b"old".to_vec()).unwrap();
+        let original = b"old".to_vec();
+        let original_pointer = original.as_ptr();
+        cache.enqueue_async_writeback(first.clone(), original).unwrap();
         cache.enqueue_async_writeback(second.clone(), b"other".to_vec()).unwrap();
         let manifest = cache.inner.read().unwrap().manifest_path();
         fs::create_dir_all(&manifest).unwrap();
 
         assert!(cache.drain_async_writeback(2).is_err());
         assert_eq!(cache.async_writeback_queue_depth(), 2);
+        assert_eq!(
+            cache.inner.read().unwrap().async_writeback_queue[0].value.as_ptr(),
+            original_pointer,
+        );
         fs::remove_dir_all(&manifest).unwrap();
         cache.enqueue_async_writeback(first.clone(), b"new".to_vec()).unwrap();
         assert_eq!(cache.async_writeback_queue_depth(), 2);

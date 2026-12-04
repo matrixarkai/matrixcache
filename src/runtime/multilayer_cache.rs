@@ -1961,6 +1961,13 @@ impl IncomingCacheValue {
         }
     }
 
+    fn into_owned(self) -> Vec<u8> {
+        match self {
+            Self::Owned(value) => value,
+            Self::Shared(value) => value.as_ref().to_vec(),
+        }
+    }
+
     fn share(&mut self) -> Arc<[u8]> {
         match self {
             Self::Shared(value) => Arc::clone(value),
@@ -8655,8 +8662,7 @@ impl MultiLayerCache {
             .collect::<Vec<_>>();
         let entries = entries
             .into_iter()
-            .map(|(key, value, logical_size)| (key, Arc::<[u8]>::from(value), logical_size))
-            .collect();
+            .map(|(key, value, logical_size)| (key, IncomingCacheValue::Owned(value), logical_size));
         let inserted = {
             let mut inner = self.inner.write().expect("cache lock poisoned");
             if !inner.started {
@@ -9729,15 +9735,16 @@ impl MultiLayerCache {
                 remaining: inner.async_writeback_queue.len(),
             });
         }
-        let originals = jobs
+        let mut originals = jobs
             .into_iter()
-            .map(|job| (job.key, Arc::<[u8]>::from(job.value)))
+            .map(|job| (job.key, IncomingCacheValue::Owned(job.value)))
             .collect::<Vec<_>>();
         let keys = originals.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
-        let mut coalesced = Vec::<(CacheKey, Arc<[u8]>, usize)>::new();
+        let mut coalesced = Vec::with_capacity(drained);
         let mut positions = AHashMap::<CacheKey, usize>::with_capacity(drained);
-        for (key, value) in &originals {
-            let entry = (key.clone(), Arc::clone(value), value.len());
+        for (key, value) in &mut originals {
+            let logical_size = value.len();
+            let entry = (key.clone(), value, logical_size);
             if let Some(index) = positions.get(key).copied() {
                 coalesced[index] = entry;
             } else {
@@ -9755,7 +9762,7 @@ impl MultiLayerCache {
                         .saturating_add(value.len() as u64);
                     inner.async_writeback_queue.push_front(CacheWritebackJob {
                         key,
-                        value: value.as_ref().to_vec(),
+                        value: value.into_owned(),
                     });
                 }
                 for (offset, key) in keys.into_iter().enumerate() {
@@ -14786,9 +14793,9 @@ impl CacheInner {
         Ok(true)
     }
 
-    fn put_batch_with_requests(
+    fn put_batch_with_requests<T: std::borrow::BorrowMut<IncomingCacheValue>>(
         &mut self,
-        entries: Vec<(CacheKey, Arc<[u8]>, usize)>,
+        entries: impl IntoIterator<Item = (CacheKey, T, usize)>,
     ) -> Result<usize, CacheError> {
         // Once for the batch, not once per entry: the sweep is bounded, and
         // running it per entry would turn it into a scan on a large batch.
@@ -14800,7 +14807,8 @@ impl CacheInner {
         let mut staged_replacement_credit: Option<(u64, u64)> = None;
         let mut inserted = 0usize;
 
-        for (key, value, logical_size) in entries {
+        for (key, mut value, logical_size) in entries {
+            let value = value.borrow_mut();
             let deadline = ssd_write_deadline(self.default_ttl_millis);
             // A later rejected entry must not leave an earlier value staged.
             if let Some(position) = staged_ssd_positions.remove(&key) {
@@ -14818,7 +14826,7 @@ impl CacheInner {
             }
             // Shared across the tiers, exactly as the single-entry path above.
             if self.disk_index.contains_key(&key) || ssd_rewrites.contains_key(&key) {
-                ssd_rewrites.insert(key.clone(), Arc::clone(&value));
+                ssd_rewrites.insert(key.clone(), value.share());
             }
             if !self.is_pinned(&key) {
                 self.pins_for(&key).entries.remove(&key);
@@ -14843,7 +14851,7 @@ impl CacheInner {
                     request.hotness,
                     decision.reason,
                 );
-                if !self.put_memory_shared(&key, Arc::clone(&value))
+                if !self.put_memory_value(&key, value)
                     && matches!(
                         self.tiering_policy.data_placement,
                         CacheDataPlacement::Tiered
@@ -14859,7 +14867,7 @@ impl CacheInner {
                         CacheAdmissionReason::PersistentMemory,
                     );
                     pmem_admitted_via_memory_fallback =
-                        self.put_pmem_shared_with_deadline(&key, Arc::clone(&value), true, deadline);
+                        self.put_pmem_shared_with_deadline(&key, value.share(), true, deadline);
                 }
             } else if !self.ssd_instance_only {
                 self.stats.memory_admission_rejected =
@@ -14876,7 +14884,7 @@ impl CacheInner {
                     request.hotness,
                     decision.reason,
                 );
-                let _ = self.put_pmem_shared_with_deadline(&key, Arc::clone(&value), true, deadline);
+                let _ = self.put_pmem_shared_with_deadline(&key, value.share(), true, deadline);
             } else if !self.ssd_instance_only {
                 self.stats.pmem_admission_rejected =
                     self.stats.pmem_admission_rejected.saturating_add(1);
@@ -14916,7 +14924,7 @@ impl CacheInner {
                 self.stats.ssd_write_through_admissions =
                     self.stats.ssd_write_through_admissions.saturating_add(1);
             }
-            let block = encode_cache_block_with_expiry(&value, self.block_options, deadline)?;
+            let block = encode_cache_block_with_expiry(value.as_ref(), self.block_options, deadline)?;
             let compressed = is_encoded_compressed_block(&block);
             let block_len = block.len();
             if block_len > self.tiering_policy.max_ssd_block_bytes
