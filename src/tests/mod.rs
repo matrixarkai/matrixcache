@@ -15849,6 +15849,31 @@ mod tests {
     }
 
     #[test]
+    fn owned_writes_only_make_shared_payloads_for_heap_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MultiLayerCache::new(1024, dir.path());
+        let capacity = SlabSizeClasses::SLAB_BYTES;
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+        let pool = arena.add_pool("dram", capacity, classes).unwrap();
+        cache.set_memory_slab_pool(arena, pool).unwrap();
+
+        let key = CacheKey::string(1, "slab");
+        let fallback = CacheKey::string(1, "fallback");
+        let mut inner = cache.inner.write().unwrap();
+        let mut small = IncomingCacheValue::Owned(b"slab".to_vec());
+        assert!(inner.put_memory_value(&key, &mut small));
+        assert!(small.existing_shared().is_none());
+        assert_eq!(inner.memory[&key].value.as_ref(), b"slab");
+        let mut large = IncomingCacheValue::Owned(vec![11; 100]);
+        assert!(inner.put_memory_value(&fallback, &mut large));
+        assert!(Arc::ptr_eq(
+            large.existing_shared().unwrap(),
+            inner.resident_value(&fallback).unwrap(),
+        ));
+    }
+
+    #[test]
     fn detached_dram_payload_keeps_the_original_slab_view() {
         let dir = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::new(1024, dir.path());

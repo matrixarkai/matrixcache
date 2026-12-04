@@ -2824,27 +2824,35 @@ impl CacheInner {
     }
 
     fn put_memory(&mut self, key: &CacheKey, value: Vec<u8>) -> bool {
-        self.put_memory_shared(key, Arc::<[u8]>::from(value))
+        self.put_memory_value(key, &mut IncomingCacheValue::Owned(value))
     }
 
-    fn retained_payload_admissible(&self, key: &CacheKey, value: &Arc<[u8]>) -> bool {
-        if !self.pin_registry.removed_seen.load(Ordering::Relaxed) || !self.pin_registry.has_handles() {
-            return true;
-        }
-        let held = self.resident_value(key).is_some_and(|current| Arc::ptr_eq(current, value))
+    fn holds_write_value(&self, key: &CacheKey, value: &Arc<[u8]>) -> bool {
+        self.memory.get(key).is_some_and(|resident| resident.value.holds_shared(value))
             || self.pmem_value(key).is_some_and(|current| Arc::ptr_eq(current, value))
             || self.pins_for(key).entries.get(key).is_some_and(|entry| {
                 entry.values.iter().any(|(current, count)| *count != 0
                     && std::ptr::eq(current.as_ptr(), Arc::as_ptr(value)))
-            });
+            })
+    }
+
+    fn retained_payload_admissible(&self, key: &CacheKey, len: usize, shared: Option<&Arc<[u8]>>) -> bool {
+        if !self.pin_registry.removed_seen.load(Ordering::Relaxed) || !self.pin_registry.has_handles() {
+            return true;
+        }
+        let held = shared.is_some_and(|value| self.holds_write_value(key, value));
         let capacity = self.memory_capacity_bytes.saturating_add(self.pmem_capacity_bytes);
         let limit = capacity.saturating_add(capacity.saturating_mul(3) / 10);
         self.pin_registry.payload_bytes()
-            .saturating_add(if held { 0 } else { value.len() as u64 }) <= limit as u64
+            .saturating_add(if held { 0 } else { len as u64 }) <= limit as u64
     }
 
     fn put_memory_shared(&mut self, key: &CacheKey, value: Arc<[u8]>) -> bool {
-        if !self.retained_payload_admissible(key, &value) {
+        self.put_memory_value(key, &mut IncomingCacheValue::Shared(value))
+    }
+
+    fn put_memory_value(&mut self, key: &CacheKey, value: &mut IncomingCacheValue) -> bool {
+        if !self.retained_payload_admissible(key, value.len(), value.existing_shared()) {
             self.stats.memory_admission_rejected = self.stats.memory_admission_rejected.saturating_add(1);
             return false;
         }
@@ -2855,7 +2863,8 @@ impl CacheInner {
             self.stats.eviction_oversize += 1;
             return false;
         }
-        let value = self.memory_payload(value);
+        let value = self.slab_memory_payload(value.as_ref())
+            .unwrap_or_else(|| MemoryPayload::Heap(value.share()));
         let charge = value_len + value.slot_padding_bytes();
         if self.memory_tiny_lfu.is_some() && !self.memory.contains_key(key) {
             // CacheLib makes room for a new item before linking it into Tiny.
@@ -2951,7 +2960,7 @@ impl CacheInner {
         persist: bool,
         deadline: Option<u64>,
     ) -> bool {
-        if !self.retained_payload_admissible(key, &value) {
+        if !self.retained_payload_admissible(key, value.len(), Some(&value)) {
             self.stats.pmem_admission_rejected = self.stats.pmem_admission_rejected.saturating_add(1);
             return false;
         }
