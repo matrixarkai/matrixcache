@@ -7,12 +7,63 @@ use super::{
 use crate::{CacheError, CacheKey};
 use ahash::AHashSet;
 use std::borrow::Cow;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"MXOBJ001";
 const SHARDED_MAGIC: &[u8; 8] = b"MXSHO001";
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct UnpublishedFile(Option<PathBuf>);
+
+impl Drop for UnpublishedFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn publish_checkpoint(path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (temporary, mut output) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(
+            ".matrixcache-object-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        match options.open(&temporary) {
+            Ok(output) => break (temporary, output),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let mut cleanup = UnpublishedFile(Some(temporary));
+    let result = output.write_all(bytes).and_then(|()| output.sync_all());
+    // Windows requires the temporary file to be closed before it can be renamed.
+    drop(output);
+    result?;
+    fs::rename(cleanup.0.as_ref().expect("unpublished file"), path)?;
+    cleanup.0 = None;
+    #[cfg(unix)]
+    crate::sync_parent_dir(path)?;
+    Ok(())
+}
 
 fn invalid() -> CacheError {
     CacheError::CorruptBlock("invalid object checkpoint".into())
@@ -73,6 +124,28 @@ fn checked_body<'a>(checkpoint: &'a [u8], magic: &[u8; 8]) -> Result<&'a [u8], C
 }
 
 impl<T> ObjectCache<T> {
+    /// Saves a checkpoint by syncing a temporary file and atomically replacing the destination.
+    ///
+    /// The parent directory must exist. On Unix the directory is synced after
+    /// replacement. A directory-sync error can occur after the replacement is visible.
+    pub fn save_checkpoint(
+        &self,
+        path: &Path,
+        encode: impl FnMut(&T) -> Result<Vec<u8>, CacheError>,
+    ) -> Result<(), CacheError> {
+        publish_checkpoint(path, &self.checkpoint(encode)?)
+    }
+
+    /// Opens a saved checkpoint and restores objects within the supplied limits.
+    pub fn open_checkpoint(
+        max_entries: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+        path: &Path,
+        decode: impl FnMut(&[u8]) -> Result<T, CacheError>,
+    ) -> Result<Self, CacheError> {
+        Self::from_checkpoint(max_entries, max_bytes, &fs::read(path)?, decode)
+    }
+
     /// Encodes a checksummed snapshot of live objects in eviction order.
     ///
     /// The codec runs outside the cache lock. The caller owns publication and
@@ -179,6 +252,25 @@ impl<T> ObjectCache<T> {
 }
 
 impl<T> ShardedObjectCache<T> {
+    /// Saves a checkpoint using the publication guarantees of [`ObjectCache::save_checkpoint`].
+    pub fn save_checkpoint(
+        &self,
+        path: &Path,
+        encode: impl FnMut(&T) -> Result<Vec<u8>, CacheError>,
+    ) -> Result<(), CacheError> {
+        publish_checkpoint(path, &self.checkpoint(encode)?)
+    }
+
+    /// Opens a saved checkpoint and restores its shards within the supplied limits.
+    pub fn open_checkpoint(
+        max_entries: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+        path: &Path,
+        decode: impl FnMut(&[u8]) -> Result<T, CacheError>,
+    ) -> Result<Self, CacheError> {
+        Self::from_checkpoint(max_entries, max_bytes, &fs::read(path)?, decode)
+    }
+
     /// Encodes each shard's resident state, including its eviction order.
     ///
     /// Shards are captured independently. Mutations in different shards may
@@ -276,6 +368,100 @@ mod tests {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| invalid())
+    }
+
+    #[test]
+    fn file_publication_preserves_previous_checkpoint_on_codec_failure() {
+        let cache = ObjectCache::new(nz(2), nz(16));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("objects.bin");
+        let item = key("a");
+        cache
+            .insert(item.clone(), Arc::new("old".to_owned()), nz(4), None)
+            .unwrap();
+        cache
+            .save_checkpoint(&path, |value| Ok(value.as_bytes().to_vec()))
+            .unwrap();
+        let previous = fs::read(&path).unwrap();
+        cache
+            .insert_or_replace(item.clone(), Arc::new("new".to_owned()), nz(4), None)
+            .unwrap();
+        assert!(cache
+            .save_checkpoint(&path, |_| Err(CacheError::InvalidConfig(
+                "codec failure".into()
+            )))
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        cache
+            .save_checkpoint(&path, |value| Ok(value.as_bytes().to_vec()))
+            .unwrap();
+        let restored = ObjectCache::open_checkpoint(nz(2), nz(16), &path, decode).unwrap();
+        assert_eq!(
+            restored.get(&item).as_deref().map(String::as_str),
+            Some("new")
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rename_failure_leaves_destination_directory_and_cleans_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("objects");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("marker"), b"untouched").unwrap();
+        let cache = ShardedObjectCache::new(nz(2), nz(4), nz(32)).unwrap();
+        assert!(matches!(
+            cache.save_checkpoint(&destination, |value: &String| Ok(value.as_bytes().to_vec())),
+            Err(CacheError::Io(_))
+        ));
+        assert_eq!(fs::read(destination.join("marker")).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        let file = directory.path().join("sharded.bin");
+        let item = key("a");
+        cache
+            .insert(item.clone(), Arc::new("persisted".to_owned()), nz(9), None)
+            .unwrap();
+        cache
+            .save_checkpoint(&file, |value| Ok(value.as_bytes().to_vec()))
+            .unwrap();
+        let restored = ShardedObjectCache::open_checkpoint(nz(4), nz(32), &file, decode).unwrap();
+        assert_eq!(
+            restored.get(&item).as_deref().map(String::as_str),
+            Some("persisted")
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_publish_one_complete_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("objects.bin");
+        let item = key("shared");
+        let old = ObjectCache::new(nz(1), nz(16));
+        let new = ObjectCache::new(nz(1), nz(16));
+        old.insert(item.clone(), Arc::new("old".to_owned()), nz(4), None)
+            .unwrap();
+        new.insert(item.clone(), Arc::new("new".to_owned()), nz(4), None)
+            .unwrap();
+        old.save_checkpoint(&path, |value| Ok(value.as_bytes().to_vec()))
+            .unwrap();
+        std::thread::scope(|scope| {
+            for cache in [&old, &new] {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..8 {
+                        cache
+                            .save_checkpoint(path, |value| Ok(value.as_bytes().to_vec()))
+                            .unwrap();
+                    }
+                });
+            }
+            for _ in 0..16 {
+                let restored = ObjectCache::open_checkpoint(nz(1), nz(16), &path, decode).unwrap();
+                let value = restored.get(&item).unwrap();
+                assert!(matches!(value.as_str(), "old" | "new"));
+            }
+        });
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
