@@ -56,6 +56,11 @@ include!("runtime/slab_arena.rs");
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
+#[path = "runtime/async_chain_reader.rs"]
+mod async_chain_reader;
+#[path = "runtime/storage_completion.rs"]
+mod storage_completion;
+pub use async_chain_reader::{AsyncChainReader, ChainReadCompletion};
 #[path = "runtime/async_storage.rs"]
 mod async_storage;
 pub use async_storage::{

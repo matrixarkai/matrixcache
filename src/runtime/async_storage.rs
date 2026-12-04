@@ -2,17 +2,16 @@
 // Copyright 2026 MatrixArkAI
 
 use super::{cache_error_for_callback, CacheBuffer, CacheError, CacheInstance, StorageEngineApi};
+use crate::storage_completion as completion;
+use completion::{CompletionReceiver, CompletionSender};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::task::{Context, Poll};
-#[path = "storage_completion.rs"]
-mod completion;
-use completion::{CompletionReceiver, CompletionSender};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 
 type WriteResult = Result<CacheBuffer, CacheError>;
