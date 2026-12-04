@@ -1778,6 +1778,7 @@ pub struct MultiLayerCache {
     async_writeback_jobs_per_round: Arc<AtomicU64>,
     async_writeback_interval_millis: Arc<AtomicU64>,
     async_promotion_worker: Arc<Mutex<Option<CacheAsyncPromotionWorker>>>,
+    chain_fills: Arc<ChainFills>,
     async_promotion_queue: Arc<Mutex<CachePromotionQueue>>,
     async_promotion_jobs_per_round: Arc<AtomicU64>,
     async_promotion_interval_millis: Arc<AtomicU64>,
@@ -1809,12 +1810,48 @@ struct CacheWorkerWeak {
     async_writeback_jobs_per_round: Weak<AtomicU64>,
     async_writeback_interval_millis: Weak<AtomicU64>,
     async_promotion_worker: Weak<Mutex<Option<CacheAsyncPromotionWorker>>>,
+    chain_fills: Weak<ChainFills>,
     async_promotion_queue: Weak<Mutex<CachePromotionQueue>>,
     async_promotion_jobs_per_round: Weak<AtomicU64>,
     async_promotion_interval_millis: Weak<AtomicU64>,
     access_record_registered: Weak<AtomicBool>,
     eviction_callbacks_registered: Weak<AtomicBool>,
     pin_registry: Weak<CachePinRegistry>,
+}
+
+#[derive(Debug, Default)]
+struct ChainFills {
+    keys: Mutex<AHashMap<CacheKey, Arc<Mutex<()>>>>,
+}
+
+struct ChainFill<'a> {
+    fills: &'a ChainFills,
+    key: &'a CacheKey,
+    turn: Arc<Mutex<()>>,
+}
+
+impl ChainFills {
+    fn join<'a>(&'a self, key: &'a CacheKey) -> ChainFill<'a> {
+        let mut keys = self.keys.lock().expect("chain fills lock poisoned");
+        let turn = if let Some(turn) = keys.get(key) {
+            Arc::clone(turn)
+        } else {
+            let turn = Arc::new(Mutex::new(()));
+            keys.insert(key.clone(), Arc::clone(&turn));
+            turn
+        };
+        ChainFill { fills: self, key, turn }
+    }
+}
+
+impl Drop for ChainFill<'_> {
+    fn drop(&mut self) {
+        let mut keys = self.fills.keys.lock().expect("chain fills lock poisoned");
+        // The map and this lease are the final owners once every waiter leaves.
+        if Arc::strong_count(&self.turn) == 2 {
+            keys.remove(self.key);
+        }
+    }
 }
 
 struct PinnedBatchCleanup<'a> {
@@ -1862,6 +1899,7 @@ impl MultiLayerCache {
             async_writeback_jobs_per_round: Arc::downgrade(&self.async_writeback_jobs_per_round),
             async_writeback_interval_millis: Arc::downgrade(&self.async_writeback_interval_millis),
             async_promotion_worker: Arc::downgrade(&self.async_promotion_worker),
+            chain_fills: Arc::downgrade(&self.chain_fills),
             async_promotion_queue: Arc::downgrade(&self.async_promotion_queue),
             async_promotion_jobs_per_round: Arc::downgrade(&self.async_promotion_jobs_per_round),
             async_promotion_interval_millis: Arc::downgrade(&self.async_promotion_interval_millis),
@@ -1886,6 +1924,7 @@ impl CacheWorkerWeak {
             async_writeback_jobs_per_round: self.async_writeback_jobs_per_round.upgrade()?,
             async_writeback_interval_millis: self.async_writeback_interval_millis.upgrade()?,
             async_promotion_worker: self.async_promotion_worker.upgrade()?,
+            chain_fills: self.chain_fills.upgrade()?,
             async_promotion_queue: self.async_promotion_queue.upgrade()?,
             async_promotion_jobs_per_round: self.async_promotion_jobs_per_round.upgrade()?,
             async_promotion_interval_millis: self.async_promotion_interval_millis.upgrade()?,
@@ -4130,6 +4169,7 @@ impl MultiLayerCache {
                 default_async_writeback_interval_millis(),
             )),
             async_promotion_worker: Arc::new(Mutex::new(None)),
+            chain_fills: Arc::new(ChainFills::default()),
             async_promotion_queue: Arc::new(Mutex::new(CachePromotionQueue {
                 jobs: VecDeque::new(),
                 positions: AHashMap::new(),
@@ -8932,8 +8972,35 @@ impl MultiLayerCache {
     /// Read a chain, allowing a synchronous DRAM refill when SSD read
     /// promotion is enabled and the hit threshold is met.
     /// A refill retains the unmodified SSD copy.
+    /// Concurrent readers of the same key reuse a successfully published refill.
     pub fn get_chain_with_promotion(&self, key: &CacheKey) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
-        self.read_chain(key, true)
+        let coordinate = {
+            let inner = self.inner.read().expect("cache lock poisoned");
+            if !inner.started {
+                return Err(CacheError::Stopped);
+            }
+            if inner.entry_expired(key, CoarseClock::now_millis()) {
+                return Ok(None);
+            }
+            if let Some(resident) = inner.memory.get(key) {
+                return Ok(resident.value.chain().cloned());
+            }
+            if inner.pmem.contains_key(key) {
+                return Ok(None);
+            }
+            inner.ssd_refill_enabled() && inner.memory_capacity_bytes != 0
+        };
+        let result = if coordinate {
+            let fill = self.chain_fills.join(key);
+            let _turn = fill.turn.lock().expect("chain fill lock poisoned");
+            // Recheck the tiers after waiting. A successful leader publishes
+            // the chain before the next reader takes its turn.
+            self.read_chain(key, true)
+        } else {
+            self.read_chain(key, true)
+        };
+        self.drain_eviction_records();
+        result
     }
 
     fn read_chain(&self, key: &CacheKey, promote: bool) -> Result<Option<Arc<SlabAllocationChain>>, CacheError> {
@@ -8995,8 +9062,6 @@ impl MultiLayerCache {
                     inner.admit_memory_payload(key, payload, started);
                 }
             }
-            drop(inner);
-            self.drain_eviction_records();
         }
         Ok(Some(chain))
     }

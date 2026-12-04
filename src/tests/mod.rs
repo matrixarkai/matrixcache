@@ -15961,7 +15961,21 @@ mod tests {
             cache.set_ssd_promotion_min_hits(2);
             assert!(cache.get_chain_with_promotion(&key).unwrap().is_some());
             assert!(cache.get_memory_chain(&key).is_none());
-            let current = cache.get_chain_with_promotion(&key).unwrap().unwrap();
+            let gate = std::sync::Barrier::new(8);
+            let views = std::thread::scope(|scope| {
+                let mut readers = Vec::new();
+                for _ in 0..8 {
+                    let (gate, key, cache) = (&gate, &key, &cache);
+                    readers.push(scope.spawn(move || {
+                        gate.wait();
+                        cache.get_chain_with_promotion(key).unwrap().unwrap()
+                    }));
+                }
+                readers.into_iter().map(|reader| reader.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert!(views.iter().all(|view| Arc::ptr_eq(view, &views[0])));
+            assert!(cache.chain_fills.keys.lock().unwrap().is_empty());
+            let current = Arc::clone(&views[0]);
             assert!(Arc::ptr_eq(&current, &cache.get_memory_chain(&key).unwrap()));
             assert!(cache.inner.read().unwrap().disk_index.contains_key(&key));
             cache.edit_memory_chain_if_current(
