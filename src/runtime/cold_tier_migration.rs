@@ -385,6 +385,7 @@ mod cold_tier_migration_tests {
     struct ReclaimingStore(
         Mutex<AHashMap<String, Vec<u8>>>,
         Mutex<Option<PausedRead>>,
+        bool,
     );
 
     #[derive(Debug)]
@@ -394,6 +395,10 @@ mod cold_tier_migration_tests {
     }
 
     impl SsdBlockStore for ReclaimingStore {
+        fn has_authoritative_recovery_inventory(&self) -> bool {
+            self.2
+        }
+
         fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
             let result = self.0.lock().unwrap().get(key).cloned().ok_or(CacheError::NotFound);
             let pause = self.1.lock().unwrap().take();
@@ -441,9 +446,52 @@ mod cold_tier_migration_tests {
             Ok(())
         }
 
-        fn visit(&self, _: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
+        fn visit(&self, visitor: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
+            if self.2 {
+                for (key, block) in self.0.lock().unwrap().iter() {
+                    if !visitor(key, StringViewBuffer::from_cache_block(key, block)?) {
+                        break;
+                    }
+                }
+            }
             Ok(())
         }
+    }
+
+    #[test]
+    fn authoritative_external_inventory_recovers_spilled_chain_without_file_mirrors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ReclaimingStore(Mutex::default(), Mutex::default(), true));
+        let open = || {
+            let cache = MultiLayerCache::try_with_ssd_store(
+                CacheOptions::new(256, 0, 4096).with_ssd_paths([dir.path().to_path_buf()]),
+                store.clone(),
+            ).unwrap();
+            let capacity = SlabSizeClasses::SLAB_BYTES;
+            let arena = Arc::new(SlabArena::new(capacity));
+            let classes = SlabSizeClasses::from_sizes([72]).unwrap();
+            let pool = arena.add_pool("chains", capacity, classes).unwrap();
+            cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+            (cache, arena, pool)
+        };
+        let key = CacheKey::string(0, "external-inventory-chain");
+        {
+            let (cache, arena, pool) = open();
+            cache.set_default_ttl(Duration::from_secs(60));
+            let chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
+            assert!(cache.put_spillable_memory_chain(key.clone(), chain).unwrap());
+            cache.set_capacity_for_tier(CacheTier::Memory, 0);
+            let inner = cache.inner.read().unwrap();
+            assert!(!inner.disk_dir.join(CACHE_MANIFEST_NAME).exists());
+            assert!(!inner.disk_path(&key).exists());
+        }
+        let (cache, _, _) = open();
+        assert_eq!(cache.recover_disk_index().unwrap().recovered_files, 1);
+        assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"parent");
+        assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl <= Duration::from_secs(60)));
+        cache.remove(&key).unwrap();
+        assert_eq!(cache.recover_disk_index().unwrap().recovered_files, 0);
+        assert!(!cache.inner.read().unwrap().disk_dir.join(CACHE_MANIFEST_NAME).exists());
     }
 
     #[test]

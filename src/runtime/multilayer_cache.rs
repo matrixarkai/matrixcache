@@ -3333,6 +3333,13 @@ struct StagedSsdBatchWrite {
 /// A caller-provided SSD cache store for MatrixCache's encoded blocks.
 /// An evicted block must read as `CacheError::NotFound`.
 pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
+    /// The store's visit enumerates all recoverable blocks with lengths and
+    /// expiration deadlines. Opting in makes MatrixCache recover from the
+    /// external store and skip compatibility block files and their manifest.
+    fn has_authoritative_recovery_inventory(&self) -> bool {
+        false
+    }
+
     /// Transfer an immutable encoded block to an owning byte view when supported.
     /// Return `Ok(None)` to use the ordinary borrowed-read path, and
     /// `Err(CacheError::NotFound)` for an authoritative miss.
@@ -3421,6 +3428,7 @@ enum SsdTierStore {
     External {
         store: Arc<dyn SsdBlockStore>,
         started: bool,
+        authoritative_recovery_inventory: bool,
         #[cfg(feature = "rocksdb-ssd")]
         write_policy: SsdWritePolicy,
     },
@@ -3748,6 +3756,10 @@ impl SsdTierStore {
             Self::Single(storage) => storage.recover_view_data(callback),
             Self::Multi(storage) => storage.recover_view_data(callback),
         }
+    }
+
+    fn has_authoritative_recovery_inventory(&self) -> bool {
+        matches!(self, Self::External { authoritative_recovery_inventory: true, .. })
     }
 
     fn visit_recovery_view_data<F>(&self, callback: &mut F) -> Result<(), CacheError>
@@ -4102,6 +4114,7 @@ impl MultiLayerCache {
         let _ = fs::create_dir_all(&disk_dir);
         let mut ssd_store = match store {
             Some(store) => SsdTierStore::External {
+                authoritative_recovery_inventory: store.has_authoritative_recovery_inventory(),
                 store,
                 started: false,
                 #[cfg(feature = "rocksdb-ssd")]
@@ -17793,6 +17806,7 @@ mod external_ssd_batch_contract_tests {
         let store = SsdTierStore::External {
             store: Arc::new(ShortBatchStore),
             started: true,
+            authoritative_recovery_inventory: false,
             #[cfg(feature = "rocksdb-ssd")]
             write_policy: SsdWritePolicy::default(),
         };
