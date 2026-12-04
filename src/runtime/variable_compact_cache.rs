@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use crate::compact_cache::{read_bucket, write_bucket};
+use crate::compact_cache::{promotion_bucket, read_bucket, write_bucket};
 use crate::{CompactLockTimeout, CompactPurge, CompactResize};
 use ahash::RandomState;
 use parking_lot::RwLock;
@@ -239,7 +239,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         output: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<usize>, VariableCompactError> {
-        self.read_with_promotion(key, output, timeout, false)
+        self.read_with_promotion(key, output, timeout, None)
     }
 
     /// Copies a value and promotes it only if the promotion lock is immediately available.
@@ -251,7 +251,19 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         key: &K,
         output: &mut [u8],
     ) -> Result<Option<usize>, VariableCompactError> {
-        self.read_with_promotion(key, output, Duration::ZERO, true)
+        self.get_into_with_promotion_timeout(key, output, Duration::ZERO)
+    }
+
+    /// Waits for the read lock, then bounds the separate wait for promotion.
+    /// A zero promotion wait tries the write lock once. A read still succeeds
+    /// if that lock is unavailable.
+    pub fn get_into_with_promotion_timeout(
+        &self,
+        key: &K,
+        output: &mut [u8],
+        promotion_timeout: Duration,
+    ) -> Result<Option<usize>, VariableCompactError> {
+        self.read_with_promotion(key, output, Duration::ZERO, Some(promotion_timeout))
     }
 
     fn read_with_promotion(
@@ -259,7 +271,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         key: &K,
         output: &mut [u8],
         timeout: Duration,
-        opportunistic: bool,
+        promotion_timeout: Option<Duration>,
     ) -> Result<Option<usize>, VariableCompactError> {
         let lock = self.bucket(key);
         let bucket = read_bucket(lock, timeout)?;
@@ -269,12 +281,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         let size = bucket.copy_out(index, Some(output))?;
         if index > 1 {
             drop(bucket);
-            let writer = if opportunistic {
-                lock.try_write()
-            } else {
-                write_bucket(lock, timeout).ok()
-            };
-            let Some(mut bucket) = writer else {
+            let Some(mut bucket) = promotion_bucket(lock, timeout, promotion_timeout) else {
                 return Ok(Some(size));
             };
             if let Some(current) = bucket.position(key).filter(|&current| current > 1) {
@@ -376,6 +383,24 @@ mod tests {
             let victim = if contended { 1 } else { 2 };
             assert_eq!(cache.peek_into(&victim, &mut output), Ok(None));
         }
+    }
+
+    #[test]
+    fn bounded_variable_promotion_returns_bytes_when_its_wait_expires() {
+        let cache = VariableCompactCache::new(NonZeroUsize::MIN, NonZeroU8::new(64).unwrap());
+        for key in 1..=4u32 {
+            cache.set(key, &[key as u8; 8]).unwrap();
+        }
+        let reader = cache.bucket(&1).read();
+        let mut output = [0; 8];
+        assert_eq!(
+            cache.get_into_with_promotion_timeout(&1, &mut output, Duration::from_millis(2)),
+            Ok(Some(8))
+        );
+        assert_eq!(output, [1; 8]);
+        drop(reader);
+        assert_eq!(cache.set(5, &[5; 8]).unwrap().evicted, 1);
+        assert_eq!(cache.peek_into(&1, &mut output), Ok(None));
     }
 
     #[test]
