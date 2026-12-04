@@ -8,6 +8,9 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+#[path = "object_checkpoint.rs"]
+mod checkpoint;
+
 /// A typed object cache could not be configured or admit an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ObjectCacheError {
