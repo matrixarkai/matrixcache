@@ -9024,7 +9024,7 @@ impl MultiLayerCache {
         let fill = self.chain_fills.join(key);
         let mut shared = fill.turn.read.lock().expect("chain fill lock poisoned");
         let (block, arena, pool, epoch) = {
-            let inner = self.inner.read().expect("cache lock poisoned");
+            let mut inner = self.inner.read().expect("cache lock poisoned");
             if let ChainReadTier::Complete(result) = inner.chain_read_from_upper_tiers(key)? {
                 return Ok(result);
             }
@@ -9036,7 +9036,36 @@ impl MultiLayerCache {
                 return Ok(Some(Arc::clone(&read.chain)));
             }
             *shared = None;
-            let Some(block) = inner.read_ssd_block(key)? else { return Ok(None) };
+            let external = match &inner.ssd_store {
+                SsdTierStore::External { store, started: true, .. }
+                    if inner.disk_index.contains_key(key) => Some(Arc::clone(store)),
+                _ => None,
+            };
+            let block = if let Some(store) = external {
+                let epoch = inner.ssd_probe_epoch;
+                drop(inner);
+                let store_key = CacheInner::inline_ssd_store_key(key);
+                let read = store.get(CacheInner::inline_ssd_store_key_str(&store_key));
+                inner = self.inner.read().expect("cache lock poisoned");
+                if let ChainReadTier::Complete(result) = inner.chain_read_from_upper_tiers(key)? {
+                    return Ok(result);
+                }
+                if inner.ssd_probe_is_current_for(key, epoch) && inner.disk_index.contains_key(key) {
+                    match read {
+                        Ok(block) => Some(block),
+                        Err(CacheError::NotFound) if !inner.legacy_block_files_possible() => None,
+                        Err(CacheError::NotFound) => inner.read_ssd_block(key)?,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    // A mutation raced the unlocked read. See the current
+                    // state under the cache lock before using any result.
+                    inner.read_ssd_block(key)?
+                }
+            } else {
+                inner.read_ssd_block(key)?
+            };
+            let Some(block) = block else { return Ok(None) };
             if !block.starts_with(CACHE_BLOCK_MAGIC) || block.get(9) != Some(&CACHE_CODEC_SLAB_CHAIN) {
                 return Ok(None);
             }
