@@ -34,6 +34,16 @@ pub struct ObjectCacheStats {
     pub bytes: usize,
 }
 
+/// Occupancy, capacity, and admission pressure of one typed-cache shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectCacheShardStats {
+    pub resident: ObjectCacheStats,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    /// Resident entries displaced to admit new objects since construction.
+    pub admission_evictions: u64,
+}
+
 /// Entry-limit adjustments based on caller-supplied available-memory samples.
 #[derive(Debug, Clone)]
 pub struct ObjectCacheMemoryPolicy {
@@ -150,7 +160,7 @@ impl ObjectCacheRssPolicy {
 }
 
 /// Periodic typed-cache maintenance. Dropping the handle stops the worker.
-#[must_use = "keep the worker handle alive to continue memory sampling"]
+#[must_use = "keep the worker handle alive to continue memory maintenance"]
 #[derive(Debug)]
 pub struct ObjectCacheMemoryWorker {
     stop: Arc<AtomicBool>,
@@ -164,6 +174,20 @@ impl ObjectCacheMemoryWorker {
         mut sample: impl FnMut() -> Option<usize> + Send + 'static,
         mut adjust: impl FnMut(&C, usize) + Send + 'static,
     ) -> Result<Self, CacheError> {
+        Self::spawn(cache, interval, move |cache, stop| {
+            if let Some(bytes) = sample() {
+                if !stop.load(Ordering::Acquire) {
+                    adjust(cache, bytes);
+                }
+            }
+        })
+    }
+
+    fn spawn<C: Send + Sync + 'static>(
+        cache: &Arc<C>,
+        interval: Duration,
+        mut tick: impl FnMut(&C, &AtomicBool) + Send + 'static,
+    ) -> Result<Self, CacheError> {
         let interval = interval.max(Duration::from_millis(1));
         let cache = Arc::downgrade(cache);
         let stop = Arc::new(AtomicBool::new(false));
@@ -173,11 +197,7 @@ impl ObjectCacheMemoryWorker {
             .spawn(move || {
                 while !worker_stop.load(Ordering::Acquire) {
                     let Some(cache) = cache.upgrade() else { break };
-                    if let Some(bytes) = sample() {
-                        if !worker_stop.load(Ordering::Acquire) {
-                            adjust(&cache, bytes);
-                        }
-                    }
+                    tick(&cache, &worker_stop);
                     drop(cache);
                     thread::park_timeout(interval);
                 }
@@ -221,6 +241,7 @@ struct State<T> {
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    admission_evictions: u64,
 }
 
 impl<T> State<T> {
@@ -239,6 +260,30 @@ impl<T> State<T> {
         let entry = self.entries.remove(key.as_ref()).expect("ordered object");
         self.bytes -= entry.bytes;
         entry.object
+    }
+
+    fn evictions_to_fit(
+        &self,
+        max_entries: usize,
+        max_bytes: usize,
+        eviction_limit: usize,
+    ) -> Option<usize> {
+        if max_entries == 0 || max_bytes == 0 {
+            return None;
+        }
+        let mut bytes = self.bytes;
+        let entries = self.entries.len();
+        if entries <= max_entries && bytes <= max_bytes {
+            return Some(0);
+        }
+        for (index, key) in self.order.iter().take(eviction_limit).enumerate() {
+            bytes -= self.entries.get(key).expect("ordered object").bytes;
+            let removed = index + 1;
+            if entries - removed <= max_entries && bytes <= max_bytes {
+                return Some(removed);
+            }
+        }
+        None
     }
 
     fn set_limits(
@@ -292,6 +337,7 @@ impl<T> ObjectCache<T> {
                 bytes: 0,
                 max_entries: max_entries.get(),
                 max_bytes: max_bytes.get(),
+                admission_evictions: 0,
             }),
             refresh: None,
         }
@@ -438,6 +484,7 @@ impl<T> ObjectCache<T> {
         });
         while state.entries.len() >= state.max_entries || state.bytes > state.max_bytes - bytes {
             discarded.push(state.evict_oldest());
+            state.admission_evictions = state.admission_evictions.saturating_add(1);
         }
         let key = shared_key.unwrap_or_else(|| Arc::new(key));
         let order_slot = state.order.track_shared(Arc::clone(&key));
@@ -625,8 +672,34 @@ impl<T> ShardedObjectCache<T> {
         self
     }
 
+    /// Returns the shard index for a key in this cache.
+    pub fn shard_index_for_key(&self, key: &CacheKey) -> usize {
+        shard_index(&self.hash, self.shards.len(), key)
+    }
+
+    /// Returns a snapshot for one shard, including expired entries still resident.
+    /// Admission evictions exclude explicit removal, resizing, and the old value of a replacement.
+    pub fn shard_stats(&self, index: usize) -> Option<ObjectCacheShardStats> {
+        let state = self
+            .shards
+            .get(index)?
+            .0
+            .state
+            .read()
+            .expect("object cache poisoned");
+        Some(ObjectCacheShardStats {
+            resident: ObjectCacheStats {
+                entries: state.entries.len(),
+                bytes: state.bytes,
+            },
+            max_entries: state.max_entries,
+            max_bytes: state.max_bytes,
+            admission_evictions: state.admission_evictions,
+        })
+    }
+
     fn shard(&self, key: &CacheKey) -> &ObjectCache<T> {
-        &self.shards[shard_index(&self.hash, self.shards.len(), key)].0
+        &self.shards[self.shard_index_for_key(key)].0
     }
 
     /// Looks up a live object and updates its shard's eviction order.
@@ -664,6 +737,241 @@ impl<T> ShardedObjectCache<T> {
     /// Removes an object and returns its handle if it was live.
     pub fn remove(&self, key: &CacheKey) -> Option<Arc<T>> {
         self.shard(key).remove(key)
+    }
+
+    /// Transfers entry and byte capacity between distinct shards without changing totals.
+    ///
+    /// Either amount can be zero. The donor must retain at least one entry and
+    /// one byte of capacity. Returns the number of entries evicted from the
+    /// donor. A later total-limit adjustment divides the resulting budget evenly.
+    pub fn transfer_shard_capacity(
+        &self,
+        donor: usize,
+        recipient: usize,
+        entries: usize,
+        bytes: usize,
+    ) -> Result<usize, CacheError> {
+        if donor == recipient {
+            return Err(CacheError::InvalidConfig(
+                "capacity transfer needs distinct shards".into(),
+            ));
+        }
+        let (lower, higher) = self
+            .shards
+            .get(donor.min(recipient))
+            .zip(self.shards.get(donor.max(recipient)))
+            .ok_or_else(|| {
+                CacheError::InvalidConfig("capacity transfer shard out of range".into())
+            })?;
+        let mut discarded = SmallVec::new();
+        let mut lower = lower.0.state.write().expect("object cache poisoned");
+        let mut higher = higher.0.state.write().expect("object cache poisoned");
+        let (donor_state, recipient_state) = if donor < recipient {
+            (&mut *lower, &mut *higher)
+        } else {
+            (&mut *higher, &mut *lower)
+        };
+        let donor_entries = donor_state
+            .max_entries
+            .checked_sub(entries)
+            .and_then(NonZeroUsize::new)
+            .ok_or(CacheError::CapacityExceeded)?;
+        let donor_bytes = donor_state
+            .max_bytes
+            .checked_sub(bytes)
+            .and_then(NonZeroUsize::new)
+            .ok_or(CacheError::CapacityExceeded)?;
+        // The old totals fit in usize, and the donor still has a positive share.
+        recipient_state.max_entries += entries;
+        recipient_state.max_bytes += bytes;
+        donor_state.set_limits(donor_entries, donor_bytes, &mut discarded);
+        drop(higher);
+        drop(lower);
+        Ok(discarded.len())
+    }
+
+    /// Moves one quantum of spare capacity toward the shard with the most admission evictions.
+    ///
+    /// Supply eviction deltas since the previous sample in shard-index order.
+    /// A donor must have zero evictions in that window and enough unused
+    /// capacity in both dimensions. Returns the donor and recipient indices.
+    pub fn rebalance_shard_capacity(
+        &self,
+        admission_evictions: &[u64],
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+    ) -> Result<Option<(usize, usize)>, CacheError> {
+        self.rebalance_shard_capacity_inner(admission_evictions, entries, bytes, 0, 1, 1)
+    }
+
+    fn rebalance_shard_capacity_inner(
+        &self,
+        admission_evictions: &[u64],
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+        donor_eviction_limit: usize,
+        min_donor_entries: usize,
+        min_donor_bytes: usize,
+    ) -> Result<Option<(usize, usize)>, CacheError> {
+        if admission_evictions.len() != self.shards.len() {
+            return Err(CacheError::InvalidConfig(
+                "expected one admission delta per shard".into(),
+            ));
+        }
+        let recipient = admission_evictions
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .max_by_key(|(_, count)| *count)
+            .map(|(index, _)| index);
+        let Some(recipient) = recipient else {
+            return Ok(None);
+        };
+        let entries = entries.get();
+        let bytes = bytes.get();
+        let mut discarded = SmallVec::new();
+        let mut states = self.lock_shards();
+        let donor = states
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| admission_evictions[*index] == 0)
+            .filter_map(|(index, state)| {
+                let spare_entries = state
+                    .max_entries
+                    .saturating_sub(state.entries.len().max(min_donor_entries));
+                let spare_bytes = state
+                    .max_bytes
+                    .saturating_sub(state.bytes.max(min_donor_bytes));
+                let quanta = (spare_entries / entries).min(spare_bytes / bytes);
+                (quanta > 0).then_some((index, quanta))
+            })
+            .max_by_key(|(_, quanta)| *quanta)
+            .map(|(index, _)| index);
+        let donor = donor.or_else(|| {
+            if donor_eviction_limit == 0 {
+                return None;
+            }
+            states
+                .iter()
+                .enumerate()
+                .filter_map(|(index, state)| {
+                    let pressure_gap =
+                        admission_evictions[recipient].saturating_sub(admission_evictions[index]);
+                    if pressure_gap == 0 {
+                        return None;
+                    }
+                    let entries = state.max_entries.checked_sub(entries)?;
+                    let bytes = state.max_bytes.checked_sub(bytes)?;
+                    if entries < min_donor_entries || bytes < min_donor_bytes {
+                        return None;
+                    }
+                    let evictions = state.evictions_to_fit(entries, bytes, donor_eviction_limit)?;
+                    (pressure_gap > evictions as u64).then_some((index, evictions))
+                })
+                .min_by_key(|(index, evictions)| (admission_evictions[*index], *evictions))
+                .map(|(index, _)| index)
+        });
+        let Some(donor) = donor else {
+            return Ok(None);
+        };
+        let donor_entries = NonZeroUsize::new(states[donor].max_entries - entries)
+            .expect("positive donor entry limit");
+        let donor_bytes =
+            NonZeroUsize::new(states[donor].max_bytes - bytes).expect("positive donor byte limit");
+        states[recipient].max_entries += entries;
+        states[recipient].max_bytes += bytes;
+        states[donor].set_limits(donor_entries, donor_bytes, &mut discarded);
+        drop(states);
+        Ok(Some((donor, recipient)))
+    }
+
+    /// Periodically samples admission evictions and moves at most one capacity quantum.
+    ///
+    /// The first window starts when the worker is created. Dropping the handle
+    /// stops the worker. It transfers only spare capacity from an unpressured shard.
+    pub fn start_shard_balance_worker(
+        self: &Arc<Self>,
+        interval: Duration,
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.start_shard_balance_worker_inner(interval, entries, bytes, 0, 1, 1)
+    }
+
+    /// Starts a balance worker that may reclaim capacity from full donor shards.
+    ///
+    /// Spare capacity is preferred. A full donor is used only when its recent
+    /// eviction count is lower than the recipient's by more than the donor
+    /// entries that would be evicted. The cap applies to each tick.
+    /// All transfers respect the supplied donor entry and byte floors.
+    pub fn start_shard_balance_worker_with_evictions(
+        self: &Arc<Self>,
+        interval: Duration,
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+        donor_eviction_limit: NonZeroUsize,
+        min_donor_entries: NonZeroUsize,
+        min_donor_bytes: NonZeroUsize,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.start_shard_balance_worker_inner(
+            interval,
+            entries,
+            bytes,
+            donor_eviction_limit.get(),
+            min_donor_entries.get(),
+            min_donor_bytes.get(),
+        )
+    }
+
+    fn start_shard_balance_worker_inner(
+        self: &Arc<Self>,
+        interval: Duration,
+        entries: NonZeroUsize,
+        bytes: NonZeroUsize,
+        donor_eviction_limit: usize,
+        min_donor_entries: usize,
+        min_donor_bytes: usize,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        let count = self.shards.len();
+        let mut previous: Vec<_> = (0..count)
+            .map(|index| {
+                self.shard_stats(index)
+                    .expect("valid shard")
+                    .admission_evictions
+            })
+            .collect();
+        let mut deltas = vec![0; count];
+        ObjectCacheMemoryWorker::spawn(self, interval, move |cache, stop| {
+            for (index, (prior, delta)) in previous.iter_mut().zip(&mut deltas).enumerate() {
+                let current = cache
+                    .shard_stats(index)
+                    .expect("valid shard")
+                    .admission_evictions;
+                *delta = current.saturating_sub(*prior);
+                *prior = current;
+            }
+            if !stop.load(Ordering::Acquire) {
+                cache
+                    .rebalance_shard_capacity_inner(
+                        &deltas,
+                        entries,
+                        bytes,
+                        donor_eviction_limit,
+                        min_donor_entries,
+                        min_donor_bytes,
+                    )
+                    .expect("shard count stays fixed");
+            }
+        })
     }
 
     fn lock_shards(&self) -> Vec<RwLockWriteGuard<'_, State<T>>> {
@@ -936,6 +1244,255 @@ mod tests {
             drop(read);
             assert_eq!(result.unwrap().as_deref(), Some(&3));
         });
+    }
+
+    #[test]
+    fn shard_stats_track_admission_evictions_but_not_resize_evictions() {
+        let cache = ShardedObjectCache::new(nz(2), nz(4), nz(16)).unwrap();
+        let keys: Vec<_> = (0..)
+            .map(|n| key(&n.to_string()))
+            .filter(|key| cache.shard_index_for_key(key) == 0)
+            .take(3)
+            .collect();
+        for key in keys {
+            cache.insert(key, Arc::new(7), nz(4), None).unwrap();
+        }
+        assert_eq!(
+            cache.shard_stats(0),
+            Some(ObjectCacheShardStats {
+                resident: ObjectCacheStats {
+                    entries: 2,
+                    bytes: 8
+                },
+                max_entries: 2,
+                max_bytes: 8,
+                admission_evictions: 1,
+            })
+        );
+        assert_eq!(cache.transfer_shard_capacity(0, 1, 1, 4).unwrap(), 1);
+        let donor = cache.shard_stats(0).unwrap();
+        let recipient = cache.shard_stats(1).unwrap();
+        assert_eq!(
+            (
+                donor.max_entries,
+                donor.max_bytes,
+                donor.admission_evictions
+            ),
+            (1, 4, 1)
+        );
+        assert_eq!(
+            (
+                recipient.max_entries,
+                recipient.max_bytes,
+                recipient.admission_evictions
+            ),
+            (3, 12, 0)
+        );
+        assert_eq!(cache.shard_stats(2), None);
+    }
+
+    #[test]
+    fn shard_balance_worker_transfers_spare_capacity_after_admission_pressure() {
+        let cache = Arc::new(ShardedObjectCache::new(nz(2), nz(6), nz(24)).unwrap());
+        let keys: [Vec<_>; 2] = std::array::from_fn(|index| {
+            (0..)
+                .map(|n| key(&n.to_string()))
+                .filter(|key| cache.shard_index_for_key(key) == index)
+                .take(4)
+                .collect()
+        });
+        cache
+            .insert(keys[1][0].clone(), Arc::new(8), nz(4), None)
+            .unwrap();
+        let worker = cache
+            .start_shard_balance_worker(Duration::from_millis(5), nz(1), nz(4))
+            .unwrap();
+        for key in &keys[0] {
+            cache.insert(key.clone(), Arc::new(7), nz(4), None).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cache.shard_stats(0).unwrap().max_entries == 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(worker);
+        let recipient = cache.shard_stats(0).unwrap();
+        let donor = cache.shard_stats(1).unwrap();
+        assert_eq!((recipient.max_entries, recipient.max_bytes), (4, 16));
+        assert_eq!((donor.max_entries, donor.max_bytes), (2, 8));
+        assert_eq!(*cache.inspect(&keys[1][0]).unwrap(), 8);
+        assert_eq!(donor.admission_evictions, 0);
+    }
+
+    #[test]
+    fn donor_reclaim_respects_eviction_cap_and_pressure_gap() {
+        let cache = ShardedObjectCache::new(nz(2), nz(6), nz(24)).unwrap();
+        let keys: [Vec<_>; 2] = std::array::from_fn(|index| {
+            (0..)
+                .map(|n| key(&n.to_string()))
+                .filter(|key| cache.shard_index_for_key(key) == index)
+                .take(3)
+                .collect()
+        });
+        for key in keys.iter().flatten() {
+            cache.insert(key.clone(), Arc::new(7), nz(4), None).unwrap();
+        }
+        let held = cache.inspect(&keys[1][0]).unwrap();
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[10, 0], nz(1), nz(8), 1, 1, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[3, 1], nz(1), nz(8), 2, 1, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[4, 1], nz(1), nz(8), 2, 3, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[4, 1], nz(1), nz(8), 2, 1, 5)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity_inner(&[4, 1], nz(1), nz(8), 2, 1, 1)
+                .unwrap(),
+            Some((1, 0))
+        );
+        assert_eq!(cache.shard_stats(1).unwrap().resident.entries, 1);
+        assert_eq!(cache.shard_stats(1).unwrap().admission_evictions, 0);
+        assert!(cache.inspect(&keys[1][0]).is_none());
+        assert_eq!(*held, 7);
+    }
+
+    #[test]
+    fn pressure_balance_moves_spare_capacity_without_donor_eviction() {
+        let cache = ShardedObjectCache::new(nz(3), nz(9), nz(36)).unwrap();
+        let keys: [Vec<_>; 3] = std::array::from_fn(|index| {
+            (0..)
+                .map(|n| key(&n.to_string()))
+                .filter(|key| cache.shard_index_for_key(key) == index)
+                .take(4)
+                .collect()
+        });
+        for group in &keys[..2] {
+            for key in group {
+                cache.insert(key.clone(), Arc::new(7), nz(4), None).unwrap();
+            }
+        }
+        let donor_key = &keys[2][0];
+        cache
+            .insert(donor_key.clone(), Arc::new(8), nz(4), None)
+            .unwrap();
+        assert!(cache
+            .rebalance_shard_capacity(&[0, 0], nz(1), nz(4))
+            .is_err());
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity(&[0, 0, 0], nz(1), nz(4))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity(&[1, 2, 1], nz(1), nz(4))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity(&[1, 2, 0], nz(3), nz(12))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .rebalance_shard_capacity(&[1, 2, 0], nz(1), nz(4))
+                .unwrap(),
+            Some((2, 1))
+        );
+        assert_eq!(*cache.inspect(donor_key).unwrap(), 8);
+        assert_eq!(cache.shard_stats(0).unwrap().max_entries, 3);
+        assert_eq!(cache.shard_stats(1).unwrap().max_entries, 4);
+        assert_eq!(cache.shard_stats(2).unwrap().max_entries, 2);
+        assert_eq!(cache.shard_stats(2).unwrap().admission_evictions, 0);
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 7,
+                bytes: 28
+            }
+        );
+    }
+
+    #[test]
+    fn transfers_capacity_between_shards_without_changing_totals() {
+        let cache = ShardedObjectCache::new(nz(2), nz(4), nz(16)).unwrap();
+        let keys: [Vec<_>; 2] = std::array::from_fn(|index| {
+            (0..)
+                .map(|n| key(&n.to_string()))
+                .filter(|key| cache.shard_index_for_key(key) == index)
+                .take(3)
+                .collect()
+        });
+        for group in &keys {
+            for key in &group[..2] {
+                cache.insert(key.clone(), Arc::new(7), nz(4), None).unwrap();
+            }
+        }
+        let retained = cache.inspect(&keys[1][0]).unwrap();
+        assert!(matches!(
+            cache.transfer_shard_capacity(1, 0, 2, 4),
+            Err(CacheError::CapacityExceeded)
+        ));
+        assert!(matches!(
+            cache.transfer_shard_capacity(1, 0, 1, 8),
+            Err(CacheError::CapacityExceeded)
+        ));
+        assert!(matches!(
+            cache.transfer_shard_capacity(1, 1, 1, 4),
+            Err(CacheError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            cache.transfer_shard_capacity(1, 2, 1, 4),
+            Err(CacheError::InvalidConfig(_))
+        ));
+        assert_eq!(cache.stats().entries, 4);
+
+        assert_eq!(cache.transfer_shard_capacity(1, 0, 1, 4).unwrap(), 1);
+        assert!(cache.inspect(&keys[1][0]).is_none());
+        assert_eq!(*retained, 7);
+        cache
+            .insert(keys[0][2].clone(), Arc::new(8), nz(4), None)
+            .unwrap();
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 4,
+                bytes: 16
+            }
+        );
+
+        assert_eq!(cache.transfer_shard_capacity(0, 1, 1, 4).unwrap(), 1);
+        assert!(cache.inspect(&keys[0][0]).is_none());
+        cache
+            .insert(keys[1][2].clone(), Arc::new(9), nz(4), None)
+            .unwrap();
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 4,
+                bytes: 16
+            }
+        );
     }
 
     #[test]
