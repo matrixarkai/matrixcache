@@ -312,6 +312,7 @@ const CACHE_BLOCK_EXPIRY_VERSION: u8 = 2;
 const INLINE_SSD_STORE_KEY_BYTES: usize = 256;
 const CACHE_CODEC_RAW: u8 = 0;
 const CACHE_CODEC_ZSTD: u8 = 1;
+const CACHE_CODEC_SLAB_CHAIN: u8 = 2;
 const CACHE_HEADER_LEN: usize = 8 + 1 + 1 + 8 + 8;
 const CACHE_EXPIRY_HEADER_LEN: usize = CACHE_HEADER_LEN + 8;
 /// The level a codec is built with when the first thing a thread does is
@@ -3287,7 +3288,10 @@ impl CacheInner {
     }
 
     fn demote_memory_victim(&mut self, key: &CacheKey, value: &MemoryPayload) -> bool {
-        if value.chain().is_some() || !self.eviction_handler_enabled || !self.demotion_is_worthwhile(key) {
+        if let MemoryPayload::Chain(value) = value {
+            return value.spill_to_ssd && self.demote_slab_chain(key, &value.chain);
+        }
+        if !self.eviction_handler_enabled || !self.demotion_is_worthwhile(key) {
             return false;
         }
         if matches!(
@@ -3311,6 +3315,28 @@ impl CacheInner {
             return self.put_ssd_bypass_if_absent(key, value.as_ref());
         }
         false
+    }
+
+    fn demote_slab_chain(&mut self, key: &CacheKey, chain: &SlabAllocationChain) -> bool {
+        if self.ssd_capacity_bytes == 0 || self.disk_index.contains_key(key)
+            || !self.demotion_is_worthwhile(key)
+        {
+            return false;
+        }
+        let deadline = match self.expiries.get(key) {
+            Some(expiry) => {
+                let Some(deadline) = ssd_write_deadline(expiry.saturating_sub(CoarseClock::now_millis())) else {
+                    return false;
+                };
+                Some(deadline)
+            }
+            None => None,
+        };
+        let Ok(checkpoint) = chain.checkpoint(None) else { return false };
+        let block = frame_cache_block_with_expiry(checkpoint.len(), CACHE_CODEC_SLAB_CHAIN, &checkpoint, deadline);
+        self.put_bypass_ssd_preencoded(
+            key, &checkpoint, block, infer_block_kind(key), extract_routing_slot(key),
+        ).unwrap_or(false)
     }
 
     fn demote_pmem_victim(&mut self, key: &CacheKey, value: &Arc<[u8]>) -> bool {

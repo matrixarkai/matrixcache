@@ -15931,6 +15931,45 @@ mod tests {
     }
 
     #[test]
+    fn spillable_slab_chain_survives_ssd_reopen_without_scalar_refill() {
+        let disk = tempfile::tempdir().unwrap();
+        let open = || {
+            let cache = MultiLayerCache::with_options(
+                CacheOptions::new(256, 0, 4096).with_ssd_paths([disk.path().to_path_buf()]),
+            );
+            let capacity = SlabSizeClasses::SLAB_BYTES;
+            let arena = Arc::new(SlabArena::new(capacity));
+            let pool = arena.add_pool("chains", capacity, SlabSizeClasses::from_sizes([72]).unwrap()).unwrap();
+            cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+            (cache, arena, pool)
+        };
+        let key = CacheKey::string(0, "spilled-chain");
+        {
+            let (cache, arena, pool) = open();
+            cache.set_default_ttl(Duration::from_secs(60));
+            let mut chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
+            for bytes in [b"first".as_slice(), b"second".as_slice()] {
+                let child = chain.allocate_child(64, bytes).unwrap();
+                chain.push(child).unwrap();
+            }
+            assert!(cache.put_spillable_memory_chain(key.clone(), chain).unwrap());
+            cache.set_capacity_for_tier(CacheTier::Memory, 0);
+            assert!(cache.get_memory_chain(&key).is_none());
+            assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"parent");
+            assert!(matches!(cache.get_bytes_with_tier(&key), Err(CacheError::UnsupportedCodec(CACHE_CODEC_SLAB_CHAIN))));
+        }
+        let (cache, _, _) = open();
+        cache.recover_disk_index().unwrap();
+        let restored = cache.get_chain(&key).unwrap().unwrap();
+        assert_eq!(restored.children().map(SlabAllocation::as_slice).collect::<Vec<_>>(), [b"second".as_slice(), b"first"]);
+        assert!(cache.get_memory_chain(&key).is_none());
+        assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO && ttl <= Duration::from_secs(60)));
+        cache.remove(&key).unwrap();
+        assert!(cache.get_chain(&key).unwrap().is_none());
+        assert_eq!(restored.parent().as_slice(), b"parent");
+    }
+
+    #[test]
     fn keyed_slab_chain_checkpoints_restore_slots_order_and_deadlines() {
         fn open() -> (MultiLayerCache, Arc<SlabArena>, usize) {
             let cache = MultiLayerCache::with_options(CacheOptions::new(1024, 0, 0));
