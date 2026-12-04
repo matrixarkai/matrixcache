@@ -815,6 +815,76 @@ enum SsdReadProbe<T> {
 type SharedSsdProbe = SsdReadProbe<Arc<[u8]>>;
 type OwnedSsdProbe = SsdReadProbe<Vec<u8>>;
 
+enum PointSsdProbe {
+    Shared(SharedSsdProbe),
+    Owned(bytes::Bytes),
+}
+
+enum PointSsdValue {
+    Shared(Arc<[u8]>),
+    Owned(bytes::Bytes),
+}
+
+impl PointSsdProbe {
+    fn decode(self) -> Result<(PointSsdValue, bool), CacheError> {
+        match self {
+            Self::Shared(block) => block.decode().map(|(value, compressed)| {
+                (PointSsdValue::Shared(value), compressed)
+            }),
+            Self::Owned(block) => {
+                if let Some(payload) = uncompressed_block_payload(&block)? {
+                    return Ok((PointSsdValue::Owned(block.slice_ref(payload)), false));
+                }
+                let compressed = is_encoded_compressed_block(&block);
+                Ok((PointSsdValue::Owned(bytes::Bytes::from(decode_cache_block(&block)?)), compressed))
+            }
+        }
+    }
+}
+
+impl PointSsdValue {
+    fn len(&self) -> usize {
+        match self {
+            Self::Shared(value) => value.len(),
+            Self::Owned(value) => value.len(),
+        }
+    }
+
+    fn share(&self) -> Arc<[u8]> {
+        match self {
+            Self::Shared(value) => Arc::clone(value),
+            Self::Owned(value) => Arc::from(value.as_ref()),
+        }
+    }
+
+    fn into_shared(self) -> Arc<[u8]> {
+        match self {
+            Self::Shared(value) => value,
+            Self::Owned(value) => Arc::from(value.as_ref()),
+        }
+    }
+
+    fn into_bytes(self) -> bytes::Bytes {
+        match self {
+            Self::Shared(value) => bytes::Bytes::from_owner(value),
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owned_ssd_point_value_keeps_the_uncompressed_payload_in_its_buffer() {
+    let options = CacheBlockOptions { compression: CacheCompression::None, ..Default::default() };
+    let block = bytes::Bytes::from(encode_cache_block_with_expiry(b"payload", options, None).unwrap());
+    let expected = uncompressed_block_payload(&block).unwrap().unwrap().as_ptr();
+    let (value, compressed) = PointSsdProbe::Owned(block).decode().unwrap();
+    let value = value.into_bytes();
+    assert!(!compressed);
+    assert_eq!(value.as_ref(), b"payload");
+    assert_eq!(value.as_ptr(), expected);
+}
+
 enum SharedSsdBatch {
     Owned(std::vec::IntoIter<Option<Vec<u8>>>),
     Captured(std::vec::IntoIter<Option<SharedSsdProbe>>),
@@ -1049,6 +1119,29 @@ impl CacheInner {
 
     fn read_shared_ssd_probe(&self, key: &CacheKey, fill_cache: bool) -> Result<Option<SharedSsdProbe>, CacheError> {
         self.read_ssd_probe(key, fill_cache, SharedSsdProbe::capture)
+    }
+
+    fn read_point_ssd_probe(
+        &self,
+        key: &CacheKey,
+        prefer_owned: bool,
+    ) -> Result<Option<PointSsdProbe>, CacheError> {
+        if prefer_owned && !self.ssd_refill_enabled() {
+            if let SsdTierStore::External { store, started: true, .. } = &self.ssd_store {
+                let store_key = Self::inline_ssd_store_key(key);
+                match store.try_get_bytes(Self::inline_ssd_store_key_str(&store_key)) {
+                    Ok(Some(block)) if !self.unindexed_timed_ssd_block(key, &block) => {
+                        return Ok(Some(PointSsdProbe::Owned(block)));
+                    }
+                    Ok(Some(_)) | Err(CacheError::NotFound) if !self.legacy_block_files_possible() => {
+                        return Ok(None);
+                    }
+                    Ok(_) | Err(CacheError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(self.read_shared_ssd_probe(key, true)?.map(PointSsdProbe::Shared))
     }
 
     fn record_shared_read_miss(&self, started: Instant) {

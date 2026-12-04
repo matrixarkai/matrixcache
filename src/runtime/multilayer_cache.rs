@@ -3178,6 +3178,13 @@ struct StagedSsdBatchWrite {
 /// A caller-provided SSD cache store for MatrixCache's encoded blocks.
 /// An evicted block must read as `CacheError::NotFound`.
 pub trait SsdBlockStore: std::fmt::Debug + Send + Sync {
+    /// Transfer an immutable encoded block to an owning byte view when supported.
+    /// Return `Ok(None)` to use the ordinary borrowed-read path, and
+    /// `Err(CacheError::NotFound)` for an authoritative miss.
+    fn try_get_bytes(&self, _key: &str) -> Result<Option<bytes::Bytes>, CacheError> {
+        Ok(None)
+    }
+
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError>;
     /// Lend an exact-key hit to the visitor exactly once, then return its result.
     /// A miss returns `NotFound` without calling the visitor.
@@ -5361,7 +5368,7 @@ impl MultiLayerCache {
         &self,
         key: &CacheKey,
     ) -> Result<Option<SharedCacheReadResult>, CacheError> {
-        self.get_owned_with_tier(key, |payload| Arc::clone(payload.shared()), |value| value)
+        self.get_owned_with_tier(key, |payload| Arc::clone(payload.shared()), |value| value, PointSsdValue::into_shared, false)
     }
 
     /// Return owning bytes and the original serving tier, retaining a DRAM slab slot on a hit.
@@ -5369,7 +5376,7 @@ impl MultiLayerCache {
         &self,
         key: &CacheKey,
     ) -> Result<Option<(bytes::Bytes, CacheReadTier)>, CacheError> {
-        self.get_owned_with_tier(key, MemoryPayload::bytes, bytes::Bytes::from_owner)
+        self.get_owned_with_tier(key, MemoryPayload::bytes, bytes::Bytes::from_owner, PointSsdValue::into_bytes, true)
     }
 
     fn get_owned_with_tier<T: AsRef<[u8]>>(
@@ -5377,6 +5384,8 @@ impl MultiLayerCache {
         key: &CacheKey,
         view_memory: impl FnOnce(&MemoryPayload) -> T,
         view_shared: impl FnOnce(Arc<[u8]>) -> T,
+        view_ssd: impl FnOnce(PointSsdValue) -> T,
+        prefer_owned_ssd: bool,
     ) -> Result<Option<(T, CacheReadTier)>, CacheError> {
         enum Resident<T> {
             Memory(T, HitOutcome),
@@ -5499,7 +5508,7 @@ impl MultiLayerCache {
 
         let (block, probe_epoch) = {
             let inner = self.inner.read().expect("cache lock poisoned");
-            (inner.read_shared_ssd_probe(key, true)?, inner.ssd_batch_probe_epoch(&[key]))
+            (inner.read_point_ssd_probe(key, prefer_owned_ssd)?, inner.ssd_batch_probe_epoch(&[key]))
         };
         match block {
             Some(block) => {
@@ -5542,7 +5551,7 @@ impl MultiLayerCache {
                             HitOutcome::NeedsMetadata => inner.record_hit(key, value.len()),
                         }
                     }
-                    return Ok(Some((view_shared(value), CacheReadTier::Ssd)));
+                    return Ok(Some((view_ssd(value), CacheReadTier::Ssd)));
                 }
                 let mut inner = self.inner.write().expect("cache lock poisoned");
                 inner.read_counters.disk_hits.add(1);
@@ -5555,7 +5564,7 @@ impl MultiLayerCache {
                     && !self.refill_ssd_probe_or_defer(
                         &mut inner,
                         key,
-                        Arc::clone(&value),
+                        value.share(),
                         probe_epoch,
                     )
                 {
@@ -5566,7 +5575,7 @@ impl MultiLayerCache {
                 inner.record_refill_latency(started);
                 drop(inner);
                 self.drain_eviction_records();
-                Ok(Some((view_shared(value), CacheReadTier::Ssd)))
+                Ok(Some((view_ssd(value), CacheReadTier::Ssd)))
             }
             None => {
                 let inner = self.inner.read().expect("cache lock poisoned");
