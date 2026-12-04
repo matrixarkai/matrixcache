@@ -85,7 +85,8 @@ impl<C> OnlineCompactCache<C> {
 
     fn resize_shards(
         &self,
-        mut resize: impl FnMut(&C) -> (Option<C>, CompactResize),
+        mut prepare: impl FnMut(&C) -> Option<C>,
+        mut populate: impl FnMut(&C, Option<&C>) -> CompactResize,
     ) -> CompactResize {
         let _resize = self.resize_lock.lock();
         let mut total = CompactResize {
@@ -93,12 +94,12 @@ impl<C> OnlineCompactCache<C> {
             evicted: 0,
         };
         for shard in &self.shards {
-            let _pause_mutations = shard.mutations.write();
-            let (replacement, outcome) = resize(&shard.read());
-            if let Some(replacement) = replacement {
-                let old = std::mem::replace(&mut *shard.table.write(), replacement);
-                drop(old);
-            }
+            let replacement = prepare(&shard.read());
+            let pause_mutations = shard.mutations.write();
+            let outcome = populate(&shard.read(), replacement.as_ref());
+            let old = replacement.map(|table| std::mem::replace(&mut *shard.table.write(), table));
+            drop(pause_mutations);
+            drop(old);
             total.retained += outcome.retained;
             total.evicted += outcome.evicted;
         }
@@ -115,7 +116,10 @@ impl<K: Copy + Eq + Hash, V: Copy> OnlineFixedCompactCache<K, V> {
     /// Resizes each shard and returns the sum of its migration counts.
     /// Concurrent mutations can change occupancy after an individual shard was counted.
     pub fn resize(&self, buckets_per_shard: NonZeroUsize) -> CompactResize {
-        self.resize_shards(|shard| shard.build_resized(buckets_per_shard))
+        self.resize_shards(
+            |shard| shard.prepare_resize(buckets_per_shard),
+            FixedCompactCache::populate_resize,
+        )
     }
 
     /// Inserts or replaces a value.
@@ -211,7 +215,10 @@ impl<K: Copy + Eq + Hash> OnlineVariableCompactCache<K> {
     /// Resizes each shard and returns the sum of its migration counts.
     /// Concurrent mutations can change occupancy after an individual shard was counted.
     pub fn resize(&self, buckets_per_shard: NonZeroUsize) -> CompactResize {
-        self.resize_shards(|shard| shard.build_resized(buckets_per_shard))
+        self.resize_shards(
+            |shard| shard.prepare_resize(buckets_per_shard),
+            VariableCompactCache::populate_resize,
+        )
     }
 
     /// Inserts or replaces a value.
@@ -321,6 +328,34 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn writes_during_resize_preparation_are_copied_into_the_replacement() {
+        let cache = OnlineFixedCompactCache::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        cache.set(7, 41);
+        thread::scope(|scope| {
+            let (entered, ready) = mpsc::channel();
+            let (resume, released) = mpsc::channel();
+            let cache = &cache;
+            let resize = scope.spawn(move || {
+                cache.resize_shards(
+                    |shard| {
+                        let replacement = shard.prepare_resize(NonZeroUsize::new(2).unwrap());
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                        replacement
+                    },
+                    FixedCompactCache::populate_resize,
+                )
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            let write = cache.set_with_timeout(7, 42, Duration::from_millis(20));
+            resume.send(()).unwrap();
+            assert_eq!(write, Ok(FixedCompactSet::Replaced(41)));
+            assert_eq!(resize.join().unwrap().retained, 1);
+        });
+        assert_eq!(cache.peek(&7), Some(42));
+    }
+
+    #[test]
     fn rebuild_serves_reads_from_same_shard_and_holds_mutations_until_publication() {
         let cache = OnlineFixedCompactCache::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
         cache.set(7, 41);
@@ -329,12 +364,15 @@ mod tests {
             let (resume, released) = mpsc::channel();
             let cache = &cache;
             let resize = scope.spawn(move || {
-                cache.resize_shards(|shard| {
-                    let result = shard.build_resized(NonZeroUsize::new(2).unwrap());
-                    entered.send(()).unwrap();
-                    released.recv().unwrap();
-                    result
-                })
+                cache.resize_shards(
+                    |shard| shard.prepare_resize(NonZeroUsize::new(2).unwrap()),
+                    |shard, replacement| {
+                        let result = shard.populate_resize(replacement);
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                        result
+                    },
+                )
             });
             ready.recv_timeout(Duration::from_secs(2)).unwrap();
             let waiting = Duration::from_millis(20);

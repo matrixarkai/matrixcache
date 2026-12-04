@@ -136,24 +136,33 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         &self,
         bucket_count: NonZeroUsize,
     ) -> (Option<Self>, CompactResize) {
-        if bucket_count.get() == self.buckets.len() {
-            return (
-                None,
-                CompactResize {
-                    retained: self
-                        .buckets
-                        .iter()
-                        .map(|bucket| bucket.read().entries.len())
-                        .sum(),
-                    evicted: 0,
-                },
+        let replacement = self.prepare_resize(bucket_count);
+        let outcome = self.populate_resize(replacement.as_ref());
+        (replacement, outcome)
+    }
+
+    pub(super) fn prepare_resize(&self, bucket_count: NonZeroUsize) -> Option<Self> {
+        (bucket_count.get() != self.buckets.len()).then(|| {
+            let mut replacement = Self::new(
+                bucket_count,
+                NonZeroU8::new(self.max_value_size).expect("nonzero maximum value size"),
             );
-        }
-        let mut replacement = Self::new(
-            bucket_count,
-            NonZeroU8::new(self.max_value_size).expect("nonzero maximum value size"),
-        );
-        replacement.hash = self.hash.clone();
+            replacement.hash = self.hash.clone();
+            replacement
+        })
+    }
+
+    pub(super) fn populate_resize(&self, replacement: Option<&Self>) -> CompactResize {
+        let Some(replacement) = replacement else {
+            return CompactResize {
+                retained: self
+                    .buckets
+                    .iter()
+                    .map(|bucket| bucket.read().entries.len())
+                    .sum(),
+                evicted: 0,
+            };
+        };
         let mut outcome = CompactResize {
             retained: 0,
             evicted: 0,
@@ -169,7 +178,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
             }
         }
         outcome.retained -= outcome.evicted;
-        (Some(replacement), outcome)
+        outcome
     }
 
     fn bucket(&self, key: &K) -> &RwLock<Bucket<K>> {
