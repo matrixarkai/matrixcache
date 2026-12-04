@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use super::ObjectCache;
+use super::{
+    object_shard_hash, shard_budget, shard_index, ObjectCache, ObjectShard, ShardedObjectCache,
+};
 use crate::{CacheError, CacheKey};
 use ahash::AHashSet;
 use std::borrow::Cow;
@@ -10,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"MXOBJ001";
+const SHARDED_MAGIC: &[u8; 8] = b"MXSHO001";
 
 fn invalid() -> CacheError {
     CacheError::CorruptBlock("invalid object checkpoint".into())
@@ -53,6 +56,20 @@ fn remaining(deadline_ms: u64) -> Result<Option<Duration>, CacheError> {
             .duration_since(SystemTime::now())
             .unwrap_or_default(),
     ))
+}
+
+fn append_checksum(output: &mut Vec<u8>) {
+    let checksum = crc32c::crc32c(output);
+    output.extend_from_slice(&checksum.to_le_bytes());
+}
+
+fn checked_body<'a>(checkpoint: &'a [u8], magic: &[u8; 8]) -> Result<&'a [u8], CacheError> {
+    let body_len = checkpoint.len().checked_sub(4).ok_or_else(invalid)?;
+    let (body, checksum) = checkpoint.split_at(body_len);
+    if crc32c::crc32c(body) != u32::from_le_bytes(checksum.try_into().unwrap()) {
+        return Err(invalid());
+    }
+    body.strip_prefix(magic).ok_or_else(invalid)
 }
 
 impl<T> ObjectCache<T> {
@@ -105,8 +122,7 @@ impl<T> ObjectCache<T> {
             output.extend_from_slice(&deadline_ms.to_le_bytes());
             write_field(&mut output, &encode(&object)?)?;
         }
-        let checksum = crc32c::crc32c(&output);
-        output.extend_from_slice(&checksum.to_le_bytes());
+        append_checksum(&mut output);
         Ok(output)
     }
 
@@ -120,12 +136,7 @@ impl<T> ObjectCache<T> {
         checkpoint: &[u8],
         mut decode: impl FnMut(&[u8]) -> Result<T, CacheError>,
     ) -> Result<Self, CacheError> {
-        let body_len = checkpoint.len().checked_sub(4).ok_or_else(invalid)?;
-        let (body, checksum) = checkpoint.split_at(body_len);
-        if crc32c::crc32c(body) != u32::from_le_bytes(checksum.try_into().unwrap()) {
-            return Err(invalid());
-        }
-        let mut body = body.strip_prefix(MAGIC).ok_or_else(invalid)?;
+        let mut body = checked_body(checkpoint, MAGIC)?;
         let cache = Self::new(max_entries, max_bytes);
         let mut seen = AHashSet::new();
         let mut count = 0;
@@ -167,6 +178,88 @@ impl<T> ObjectCache<T> {
     }
 }
 
+impl<T> ShardedObjectCache<T> {
+    /// Encodes each shard's resident state, including its eviction order.
+    ///
+    /// Shards are captured independently. Mutations in different shards may
+    /// therefore be observed at different times. Codec callbacks run outside
+    /// the locks. The caller owns durable publication of the checkpoint.
+    pub fn checkpoint(
+        &self,
+        mut encode: impl FnMut(&T) -> Result<Vec<u8>, CacheError>,
+    ) -> Result<Vec<u8>, CacheError> {
+        let mut output = SHARDED_MAGIC.to_vec();
+        output.extend_from_slice(&(self.shards.len() as u64).to_le_bytes());
+        for seed in self.seeds {
+            output.extend_from_slice(&seed.to_le_bytes());
+        }
+        for shard in &self.shards {
+            write_field(&mut output, &shard.0.checkpoint(&mut encode)?)?;
+        }
+        append_checksum(&mut output);
+        Ok(output)
+    }
+
+    /// Restores the original shard count, key placement, and eviction order.
+    ///
+    /// The supplied total budgets are divided across the saved shard count.
+    /// Restore validates shard routing and requires a compatible hash implementation.
+    pub fn from_checkpoint(
+        max_entries: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+        checkpoint: &[u8],
+        mut decode: impl FnMut(&[u8]) -> Result<T, CacheError>,
+    ) -> Result<Self, CacheError> {
+        let mut body = checked_body(checkpoint, SHARDED_MAGIC)?;
+        let count = usize::try_from(read_u64(&mut body)?).map_err(|_| invalid())?;
+        if count == 0 {
+            return Err(invalid());
+        }
+        if count > max_entries.get() || count > max_bytes.get() {
+            return Err(CacheError::CapacityExceeded);
+        }
+        let mut seeds = [0; 4];
+        for seed in &mut seeds {
+            *seed = read_u64(&mut body)?;
+        }
+        if count > body.len() / (4 + MAGIC.len() + 4) {
+            return Err(invalid());
+        }
+        let hash = object_shard_hash(seeds);
+        let mut shards = Vec::with_capacity(count);
+        for index in 0..count {
+            let frame = read_field(&mut body)?;
+            let shard = ObjectCache::from_checkpoint(
+                shard_budget(max_entries, count, index),
+                shard_budget(max_bytes, count, index),
+                frame,
+                &mut decode,
+            )?;
+            if shard
+                .state
+                .read()
+                .expect("object cache poisoned")
+                .entries
+                .keys()
+                .any(|key| shard_index(&hash, count, key) != index)
+            {
+                return Err(CacheError::InvalidConfig(
+                    "incompatible object checkpoint shard routing".into(),
+                ));
+            }
+            shards.push(ObjectShard(shard));
+        }
+        if !body.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            shards,
+            hash,
+            seeds,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +276,82 @@ mod tests {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| invalid())
+    }
+
+    #[test]
+    fn sharded_checkpoint_preserves_routing_and_local_eviction_order() {
+        let cache = ShardedObjectCache::new(nz(2), nz(4), nz(32)).unwrap();
+        let keys: [Vec<_>; 2] = std::array::from_fn(|shard| {
+            (0..1024)
+                .map(|i| key(&format!("object-{i}")))
+                .filter(|key| shard_index(&cache.hash, 2, key) == shard)
+                .take(3)
+                .collect()
+        });
+        for group in &keys {
+            cache
+                .insert(group[0].clone(), Arc::new("first".to_owned()), nz(7), None)
+                .unwrap();
+            cache
+                .insert(group[1].clone(), Arc::new("second".to_owned()), nz(9), None)
+                .unwrap();
+            assert_eq!(
+                cache.get(&group[0]).as_deref().map(String::as_str),
+                Some("first")
+            );
+        }
+        let snapshot = cache
+            .checkpoint(|value| Ok(value.as_bytes().to_vec()))
+            .unwrap();
+        let restored =
+            ShardedObjectCache::from_checkpoint(nz(4), nz(32), &snapshot, decode).unwrap();
+        assert_eq!(restored.stats().bytes, 32);
+        for (shard, group) in keys.iter().enumerate() {
+            assert_eq!(shard_index(&restored.hash, 2, &group[0]), shard);
+            assert_eq!(
+                restored.inspect(&group[1]).as_deref().map(String::as_str),
+                Some("second")
+            );
+            restored
+                .insert(group[2].clone(), Arc::new("third".into()), nz(9), None)
+                .unwrap();
+            assert_eq!(restored.inspect(&group[1]), None);
+            assert_eq!(
+                restored.inspect(&group[0]).as_deref().map(String::as_str),
+                Some("first")
+            );
+        }
+        assert!(matches!(
+            ShardedObjectCache::from_checkpoint(nz(1), nz(32), &snapshot, decode),
+            Err(CacheError::CapacityExceeded)
+        ));
+    }
+
+    #[test]
+    fn sharded_restore_rejects_valid_shard_frames_in_the_wrong_order() {
+        let cache = ShardedObjectCache::new(nz(2), nz(4), nz(32)).unwrap();
+        let key = (0..1024)
+            .map(|i| key(&format!("key-{i}")))
+            .find(|key| shard_index(&cache.hash, 2, key) == 0)
+            .unwrap();
+        cache
+            .insert(key, Arc::new("value".to_owned()), nz(7), None)
+            .unwrap();
+        let snapshot = cache
+            .checkpoint(|value| Ok(value.as_bytes().to_vec()))
+            .unwrap();
+        let header_len = SHARDED_MAGIC.len() + 8 + 4 * 8;
+        let mut frames = &snapshot[header_len..snapshot.len() - 4];
+        let first = read_field(&mut frames).unwrap();
+        let second = read_field(&mut frames).unwrap();
+        let mut swapped = snapshot[..header_len].to_vec();
+        write_field(&mut swapped, second).unwrap();
+        write_field(&mut swapped, first).unwrap();
+        append_checksum(&mut swapped);
+        assert!(matches!(
+            ShardedObjectCache::from_checkpoint(nz(4), nz(32), &swapped, decode),
+            Err(CacheError::InvalidConfig(_))
+        ));
     }
 
     #[test]
