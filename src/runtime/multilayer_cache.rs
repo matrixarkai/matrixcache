@@ -1949,6 +1949,7 @@ struct MemoryResident {
 enum IncomingCacheValue {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
+    View(bytes::Bytes),
 }
 
 impl AsRef<[u8]> for IncomingCacheValue {
@@ -1956,6 +1957,7 @@ impl AsRef<[u8]> for IncomingCacheValue {
         match self {
             Self::Owned(value) => value,
             Self::Shared(value) => value,
+            Self::View(value) => value,
         }
     }
 }
@@ -1967,7 +1969,7 @@ impl IncomingCacheValue {
 
     fn existing_shared(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Self::Owned(_) => None,
+            Self::Owned(_) | Self::View(_) => None,
             Self::Shared(value) => Some(value),
         }
     }
@@ -1976,12 +1978,18 @@ impl IncomingCacheValue {
         match self {
             Self::Owned(value) => value,
             Self::Shared(value) => value.as_ref().to_vec(),
+            Self::View(value) => value.to_vec(),
         }
     }
 
     fn share(&mut self) -> Arc<[u8]> {
         match self {
             Self::Shared(value) => Arc::clone(value),
+            Self::View(value) => {
+                let shared = Arc::from(value.as_ref());
+                *self = Self::Shared(Arc::clone(&shared));
+                shared
+            }
             Self::Owned(value) => {
                 let value: Arc<[u8]> = Arc::from(std::mem::take(value));
                 *self = Self::Shared(Arc::clone(&value));
@@ -5525,7 +5533,7 @@ impl MultiLayerCache {
 
         let (block, probe_epoch) = {
             let inner = self.inner.read().expect("cache lock poisoned");
-            (inner.read_point_ssd_probe(key, prefer_owned_ssd)?, inner.ssd_batch_probe_epoch(&[key]))
+            (inner.read_point_ssd_probe(key, self.use_owned_ssd_view(&inner, prefer_owned_ssd))?, inner.ssd_batch_probe_epoch(&[key]))
         };
         match block {
             Some(block) => {
@@ -5578,10 +5586,10 @@ impl MultiLayerCache {
                 }
                 inner.record_hit(key, value.len());
                 if !inner.ssd_instance_only
-                    && !self.refill_ssd_probe_or_defer(
+                    && !self.refill_ssd_view_or_defer(
                         &mut inner,
                         key,
-                        value.share(),
+                        &value,
                         probe_epoch,
                     )
                 {
@@ -5664,7 +5672,7 @@ impl MultiLayerCache {
             let candidate_keys = keys
                 .iter()
                 .collect::<SmallVec<[&CacheKey; INLINE_BATCH_KEYS]>>();
-            let blocks = inner.read_point_ssd_batch(&candidate_keys, T::PREFER_OWNED_SSD)?;
+            let blocks = inner.read_point_ssd_batch(&candidate_keys, self.use_owned_ssd_view(&inner, T::PREFER_OWNED_SSD))?;
             let hit_epoch = CoarseClock::now_millis();
             inner.reconfigure_refresh_window(hit_epoch);
             (blocks, hit_epoch)
@@ -5760,14 +5768,14 @@ impl MultiLayerCache {
                 .iter()
                 .collect::<SmallVec<[&CacheKey; INLINE_BATCH_KEYS]>>();
             (
-                inner.read_shared_ssd_probes(&candidate_keys)?,
+                inner.read_point_ssd_batch(&candidate_keys, self.use_owned_ssd_view(&inner, T::PREFER_OWNED_SSD))?,
                 inner.ssd_batch_probe_epoch(&candidate_keys),
             )
         };
 
-        // Owning byte views do not expose the Arc required by promotion.
+        // Owning byte views do not expose the original backing required by promotion.
         // Keep those handles only for this refill pass.
-        let mut refill_values = SmallVec::<[Arc<[u8]>; INLINE_BATCH_KEYS]>::new();
+        let mut refill_values = SmallVec::<[PointSsdValue; INLINE_BATCH_KEYS]>::new();
         let mut disk_hits = 0u64;
         let mut compressed_hits = 0u64;
         for (position, block) in blocks.into_iter().enumerate() {
@@ -5777,9 +5785,9 @@ impl MultiLayerCache {
             let (value, compressed) = block.decode()?;
             compressed_hits = compressed_hits.saturating_add(u64::from(compressed));
             if T::KEEP_REFILL_VALUES {
-                refill_values.push(Arc::clone(&value));
+                refill_values.push(value.clone());
             }
-            results[position] = Some(T::from_hit(value, CacheReadTier::Ssd));
+            results[position] = Some(T::from_point_ssd(value));
             disk_hits = disk_hits.saturating_add(1);
         }
         let misses = keys.len() as u64 - disk_hits;
@@ -5800,10 +5808,10 @@ impl MultiLayerCache {
                     continue;
                 };
                 inner.record_hit(key, value.bytes().len());
-                if !self.refill_ssd_probe_or_defer(
+                if !self.refill_ssd_view_or_defer(
                     &mut inner,
                     key,
-                    value.shared().map(Arc::clone)
+                    &value.shared().map(|value| PointSsdValue::Shared(Arc::clone(value)))
                         .or_else(|| refill_values.next())
                         .expect("a decoded hit has a refill handle"),
                     probe_epoch,
@@ -6031,7 +6039,7 @@ impl MultiLayerCache {
             let (blocks, probe_epoch, refill_disabled) = {
                 let inner = self.inner.read().expect("cache lock poisoned");
                 (
-                    inner.read_point_ssd_batch(&candidate_keys, T::PREFER_OWNED_SSD)?,
+                    inner.read_point_ssd_batch(&candidate_keys, self.use_owned_ssd_view(&inner, T::PREFER_OWNED_SSD))?,
                     inner.ssd_batch_probe_epoch(&candidate_keys),
                     !inner.ssd_refill_enabled(),
                 )
@@ -6140,13 +6148,12 @@ impl MultiLayerCache {
                                     inner.stats.compressed_hits.saturating_add(1);
                             }
                             inner.record_hit(key, value.len());
-                            // `value` is already the `Arc<[u8]>` this batch
-                            // returns, so the tier takes a handle to it.
+                            // Refill from the same decoded backing used for the result.
                             if !inner.ssd_instance_only
-                                && !self.refill_ssd_probe_or_defer(
+                                && !self.refill_ssd_view_or_defer(
                                     &mut inner,
                                     key,
-                                    value.share(),
+                                    &value,
                                     probe_epoch,
                                 )
                             {
@@ -9461,6 +9468,30 @@ impl MultiLayerCache {
         {
             inner.stats.refill_failures = inner.stats.refill_failures.saturating_add(1);
         }
+    }
+
+    fn use_owned_ssd_view(&self, inner: &CacheInner, requested: bool) -> bool {
+        requested && (!inner.ssd_refill_enabled()
+            || (inner.memory_slab_pool.is_some() && self.async_promotion_configuration().is_none()))
+    }
+
+    fn refill_ssd_view_or_defer(
+        &self,
+        inner: &mut CacheInner,
+        key: &CacheKey,
+        value: &PointSsdValue,
+        probe_epoch: u64,
+    ) -> bool {
+        if !inner.ssd_refill_enabled() {
+            return true;
+        }
+        if let PointSsdValue::Owned(bytes) = value {
+            if self.async_promotion_configuration().is_none() {
+                let current = inner.ssd_probe_is_current_for(key, probe_epoch);
+                return inner.refill_ssd_probe_value(key, IncomingCacheValue::View(bytes.clone()), current);
+            }
+        }
+        self.refill_ssd_probe_or_defer(inner, key, value.share(), probe_epoch)
     }
 
     fn refill_ssd_probe_or_defer(

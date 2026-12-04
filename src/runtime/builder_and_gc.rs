@@ -820,6 +820,7 @@ enum PointSsdProbe {
     Owned(bytes::Bytes),
 }
 
+#[derive(Clone)]
 enum PointSsdValue {
     Shared(Arc<[u8]>),
     Owned(bytes::Bytes),
@@ -1142,7 +1143,7 @@ impl CacheInner {
         key: &CacheKey,
         prefer_owned: bool,
     ) -> Result<Option<PointSsdProbe>, CacheError> {
-        if prefer_owned && !self.ssd_refill_enabled() {
+        if prefer_owned && (!self.ssd_refill_enabled() || self.memory_slab_pool.is_some()) {
             if let SsdTierStore::External { store, started: true, .. } = &self.ssd_store {
                 let store_key = Self::inline_ssd_store_key(key);
                 match store.try_get_bytes(Self::inline_ssd_store_key_str(&store_key)) {
@@ -1246,7 +1247,7 @@ impl CacheInner {
         keys: &[&CacheKey],
         prefer_owned: bool,
     ) -> Result<PointSsdBatch, CacheError> {
-        if prefer_owned && !self.ssd_refill_enabled() {
+        if prefer_owned && (!self.ssd_refill_enabled() || self.memory_slab_pool.is_some()) {
             if let SsdTierStore::External { store, started: true, .. } = &self.ssd_store {
                 let (buffer, ranges) = Self::ssd_batch_store_key_ranges(keys);
                 let store_keys = ranges.iter().map(|range| &buffer[range.clone()])
@@ -3449,6 +3450,15 @@ impl CacheInner {
     }
 
     fn refill_ssd_probe(&mut self, key: &CacheKey, value: Arc<[u8]>, current: bool) -> bool {
+        self.refill_ssd_probe_value(key, IncomingCacheValue::Shared(value), current)
+    }
+
+    fn refill_ssd_probe_value(
+        &mut self,
+        key: &CacheKey,
+        value: IncomingCacheValue,
+        current: bool,
+    ) -> bool {
         if !self.ssd_refill_enabled()
             || !current
             || !self.started
@@ -3467,7 +3477,7 @@ impl CacheInner {
         let epoch = self.ssd_probe_epoch;
         let journal_index = epoch.saturating_add(1) as usize % self.ssd_probe_mutations.len();
         let previous_mutation = self.ssd_probe_mutations[journal_index];
-        let refilled = self.refill_from_ssd_shared(key, value);
+        let refilled = self.refill_from_ssd_value(key, value);
         // The cache lock stays exclusive here. Suppress only the single
         // resident insertion increment; any extra mutation keeps the guard.
         if refilled && memory_target && spare_memory && self.memory.contains_key(key)
@@ -3489,16 +3499,16 @@ impl CacheInner {
         }
     }
 
-    fn refill_from_ssd_shared(&mut self, key: &CacheKey, value: Arc<[u8]>) -> bool {
+    fn refill_from_ssd_value(&mut self, key: &CacheKey, mut value: IncomingCacheValue) -> bool {
         if self.ssd_refill_targets_pmem(value.len()) {
-            return self.put_pmem_shared(key, value);
+            return self.put_pmem_shared(key, value.share());
         }
-        let admitted = self.put_memory_shared(key, Arc::clone(&value));
+        let admitted = self.put_memory_value(key, &mut value);
         if !admitted
             && matches!(self.tiering_policy.data_placement, CacheDataPlacement::Tiered)
             && self.pmem_capacity_bytes > 0 && value.len() <= self.pmem_capacity_bytes
         {
-            return self.put_pmem_shared(key, value);
+            return self.put_pmem_shared(key, value.share());
         }
         admitted
     }
