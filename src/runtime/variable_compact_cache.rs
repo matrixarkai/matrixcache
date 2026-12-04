@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use crate::CompactPurge;
+use crate::compact_cache::{read_bucket, write_bucket};
+use crate::{CompactLockTimeout, CompactPurge};
 use ahash::RandomState;
+use parking_lot::RwLock;
 use std::hash::Hash;
 use std::mem::size_of;
 use std::num::{NonZeroU8, NonZeroUsize};
-use std::sync::RwLock;
+use std::time::Duration;
 
-/// An input or output buffer exceeded the bounds of a compact-cache operation.
+/// A variable-size operation exceeded its buffer or lock wait limit.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum VariableCompactError {
+    #[error(transparent)]
+    Timeout(#[from] CompactLockTimeout),
     #[error("compact-cache value has {size} bytes, maximum is {max}")]
     ValueTooLarge { size: usize, max: usize },
     #[error("compact-cache output needs {needed} bytes")]
@@ -124,6 +128,16 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
     /// Writes a value and makes the key the most recent entry of its bucket.
     /// An oversized input leaves the cache untouched.
     pub fn set(&self, key: K, value: &[u8]) -> Result<VariableCompactSet, VariableCompactError> {
+        self.set_with_timeout(key, value, Duration::ZERO)
+    }
+
+    /// Sets a value with a lock wait limit. Zero waits indefinitely.
+    pub fn set_with_timeout(
+        &self,
+        key: K,
+        value: &[u8],
+        timeout: Duration,
+    ) -> Result<VariableCompactSet, VariableCompactError> {
         let max = usize::from(self.max_value_size);
         if value.len() > max {
             return Err(VariableCompactError::ValueTooLarge {
@@ -131,7 +145,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
                 max,
             });
         }
-        let mut bucket = self.bucket(&key).write().expect("compact bucket poisoned");
+        let mut bucket = write_bucket(self.bucket(&key), timeout)?;
         let previous = bucket.position(&key);
         if let Some(index) = previous {
             let entry = &bucket.entries[index];
@@ -174,15 +188,29 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         key: &K,
         output: &mut [u8],
     ) -> Result<Option<usize>, VariableCompactError> {
+        self.get_into_with_timeout(key, output, Duration::ZERO)
+    }
+
+    /// Reads with a lock wait limit. Zero waits indefinitely.
+    ///
+    /// If the separate promotion lock times out, the already copied value is returned.
+    pub fn get_into_with_timeout(
+        &self,
+        key: &K,
+        output: &mut [u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>, VariableCompactError> {
         let lock = self.bucket(key);
-        let bucket = lock.read().expect("compact bucket poisoned");
+        let bucket = read_bucket(lock, timeout)?;
         let Some(index) = bucket.position(key) else {
             return Ok(None);
         };
         let size = bucket.copy_out(index, Some(output))?;
         if index > 1 {
             drop(bucket);
-            let mut bucket = lock.write().expect("compact bucket poisoned");
+            let Ok(mut bucket) = write_bucket(lock, timeout) else {
+                return Ok(Some(size));
+            };
             if let Some(current) = bucket.position(key).filter(|&current| current > 1) {
                 bucket.entries[..=current].rotate_right(1);
             }
@@ -196,7 +224,17 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         key: &K,
         output: &mut [u8],
     ) -> Result<Option<usize>, VariableCompactError> {
-        let bucket = self.bucket(key).read().expect("compact bucket poisoned");
+        self.peek_into_with_timeout(key, output, Duration::ZERO)
+    }
+
+    /// Reads without promotion, with a lock wait limit. Zero waits indefinitely.
+    pub fn peek_into_with_timeout(
+        &self,
+        key: &K,
+        output: &mut [u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>, VariableCompactError> {
+        let bucket = read_bucket(self.bucket(key), timeout)?;
         bucket
             .position(key)
             .map(|index| bucket.copy_out(index, Some(output)))
@@ -209,7 +247,17 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         key: &K,
         output: Option<&mut [u8]>,
     ) -> Result<Option<usize>, VariableCompactError> {
-        let mut bucket = self.bucket(key).write().expect("compact bucket poisoned");
+        self.remove_with_timeout(key, output, Duration::ZERO)
+    }
+
+    /// Removes a value with a lock wait limit. Zero waits indefinitely.
+    pub fn remove_with_timeout(
+        &self,
+        key: &K,
+        output: Option<&mut [u8]>,
+        timeout: Duration,
+    ) -> Result<Option<usize>, VariableCompactError> {
+        let mut bucket = write_bucket(self.bucket(key), timeout)?;
         let Some(index) = bucket.position(key) else {
             return Ok(None);
         };
@@ -225,7 +273,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
     /// into this cache. Other threads may access buckets outside the current scan.
     pub fn purge(&self, mut filter: impl FnMut(&K, &[u8]) -> CompactPurge) -> bool {
         for lock in &self.buckets {
-            let mut bucket = lock.write().expect("compact bucket poisoned");
+            let mut bucket = lock.write();
             let mut index = 0;
             while let Some(entry) = bucket.entries.get(index) {
                 match filter(&entry.key, bucket.payload(entry)) {
@@ -242,6 +290,45 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_lock_failure_preserves_variable_payload_and_output() {
+        let cache = VariableCompactCache::new(NonZeroUsize::MIN, NonZeroU8::new(64).unwrap());
+        for key in 1..=4u32 {
+            cache.set(key, &[key as u8; 8]).unwrap();
+        }
+        let wait = Duration::from_millis(2);
+        let writer = cache.bucket(&1).write();
+        let mut output = [77; 8];
+        let timeout = VariableCompactError::Timeout(CompactLockTimeout);
+        assert_eq!(
+            cache.get_into_with_timeout(&1, &mut output, wait),
+            Err(timeout)
+        );
+        assert_eq!(
+            cache.peek_into_with_timeout(&1, &mut output, wait),
+            Err(VariableCompactError::Timeout(CompactLockTimeout))
+        );
+        assert_eq!(
+            cache.remove_with_timeout(&1, Some(&mut output), wait),
+            Err(VariableCompactError::Timeout(CompactLockTimeout))
+        );
+        assert_eq!(
+            cache.set_with_timeout(1, &[99; 8], wait),
+            Err(VariableCompactError::Timeout(CompactLockTimeout))
+        );
+        assert_eq!(output, [77; 8]);
+        drop(writer);
+        let reader = cache.bucket(&1).read();
+        assert_eq!(
+            cache.get_into_with_timeout(&1, &mut output, wait),
+            Ok(Some(8))
+        );
+        assert_eq!(output, [1; 8]);
+        drop(reader);
+        assert_eq!(cache.set(5, &[5; 8]).unwrap().evicted, 1);
+        assert_eq!(cache.peek_into(&1, &mut output), Ok(None));
+    }
 
     #[test]
     fn purge_preserves_payloads_when_adjacent_removals_move_data() {

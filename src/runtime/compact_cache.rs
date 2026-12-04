@@ -2,11 +2,39 @@
 // Copyright 2026 MatrixArkAI
 
 use ahash::RandomState;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::sync::RwLock;
+use std::time::Duration;
 
 const ENTRIES: usize = 8;
+
+/// A compact-cache bucket could not be locked within the configured wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("compact-cache bucket lock timed out")]
+pub struct CompactLockTimeout;
+
+pub(super) fn read_bucket<T>(
+    lock: &RwLock<T>,
+    timeout: Duration,
+) -> Result<RwLockReadGuard<'_, T>, CompactLockTimeout> {
+    if timeout.is_zero() {
+        Ok(lock.read())
+    } else {
+        lock.try_read_for(timeout).ok_or(CompactLockTimeout)
+    }
+}
+
+pub(super) fn write_bucket<T>(
+    lock: &RwLock<T>,
+    timeout: Duration,
+) -> Result<RwLockWriteGuard<'_, T>, CompactLockTimeout> {
+    if timeout.is_zero() {
+        Ok(lock.write())
+    } else {
+        lock.try_write_for(timeout).ok_or(CompactLockTimeout)
+    }
+}
 
 /// Decision made for each entry during a compact-cache purge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,32 +113,60 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
 
     /// Inserts a new entry as the most recent entry or updates an existing value.
     pub fn set(&self, key: K, value: V) -> FixedCompactSet<K, V> {
-        let mut bucket = self.bucket(&key).write().expect("compact bucket poisoned");
+        self.set_with_timeout(key, value, Duration::ZERO)
+            .expect("blocking bucket write")
+    }
+
+    /// Sets a value, waiting at most `timeout` for the lock. Zero waits indefinitely.
+    pub fn set_with_timeout(
+        &self,
+        key: K,
+        value: V,
+        timeout: Duration,
+    ) -> Result<FixedCompactSet<K, V>, CompactLockTimeout> {
+        let mut bucket = write_bucket(self.bucket(&key), timeout)?;
         if let Some(index) = bucket.position(&key) {
             let (_, old) = bucket.slots[index]
                 .replace((key, value))
                 .expect("occupied slot");
-            return FixedCompactSet::Replaced(old);
+            return Ok(FixedCompactSet::Replaced(old));
         }
 
         bucket.slots.rotate_right(1);
-        match bucket.slots[0].replace((key, value)) {
+        Ok(match bucket.slots[0].replace((key, value)) {
             Some((evicted_key, evicted_value)) => {
                 FixedCompactSet::Evicted(evicted_key, evicted_value)
             }
             None => FixedCompactSet::Inserted,
-        }
+        })
     }
 
     /// Reads a key and promotes a hit outside the bucket's first three slots.
     pub fn get(&self, key: &K) -> Option<V> {
+        self.get_with_timeout(key, Duration::ZERO)
+            .expect("blocking bucket read")
+    }
+
+    /// Reads a value with a lock wait limit. Zero waits indefinitely.
+    ///
+    /// Promotion is best effort and uses the same limit for its separate lock.
+    /// If promotion times out, returns the value already read.
+    pub fn get_with_timeout(
+        &self,
+        key: &K,
+        timeout: Duration,
+    ) -> Result<Option<V>, CompactLockTimeout> {
         let lock = self.bucket(key);
-        let bucket = lock.read().expect("compact bucket poisoned");
-        let index = bucket.position(key)?;
+        let bucket = read_bucket(lock, timeout)?;
+        let Some(index) = bucket.position(key) else {
+            return Ok(None);
+        };
         let (_, value) = bucket.slots[index].expect("occupied slot");
         if index > ENTRIES / 4 {
             drop(bucket);
-            let mut bucket = lock.write().expect("compact bucket poisoned");
+            let Ok(mut bucket) = write_bucket(lock, timeout) else {
+                return Ok(Some(value));
+            };
             if let Some(current) = bucket
                 .position(key)
                 .filter(|&current| current > ENTRIES / 4)
@@ -118,21 +174,41 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
                 bucket.slots[..=current].rotate_right(1);
             }
         }
-        Some(value)
+        Ok(Some(value))
     }
 
     /// Reads a key without changing the order in its bucket.
     pub fn peek(&self, key: &K) -> Option<V> {
-        let bucket = self.bucket(key).read().expect("compact bucket poisoned");
-        bucket.slots[bucket.position(key)?].map(|(_, value)| value)
+        self.peek_with_timeout(key, Duration::ZERO)
+            .expect("blocking bucket read")
+    }
+
+    /// Reads without promotion, with an optional lock wait limit. Zero waits indefinitely.
+    pub fn peek_with_timeout(
+        &self,
+        key: &K,
+        timeout: Duration,
+    ) -> Result<Option<V>, CompactLockTimeout> {
+        let bucket = read_bucket(self.bucket(key), timeout)?;
+        Ok(bucket
+            .position(key)
+            .and_then(|index| bucket.slots[index].map(|(_, value)| value)))
     }
 
     /// Removes a key and returns its last stored value.
     pub fn remove(&self, key: &K) -> Option<V> {
-        let mut bucket = self.bucket(key).write().expect("compact bucket poisoned");
-        let index = bucket.position(key)?;
-        let (_, value) = bucket.remove(index);
-        Some(value)
+        self.remove_with_timeout(key, Duration::ZERO)
+            .expect("blocking bucket write")
+    }
+
+    /// Removes a value with a lock wait limit. Zero waits indefinitely.
+    pub fn remove_with_timeout(
+        &self,
+        key: &K,
+        timeout: Duration,
+    ) -> Result<Option<V>, CompactLockTimeout> {
+        let mut bucket = write_bucket(self.bucket(key), timeout)?;
+        Ok(bucket.position(key).map(|index| bucket.remove(index).1))
     }
 
     /// Filters entries from most to least recent within each bucket.
@@ -142,7 +218,7 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
     /// into this cache. Other threads may access buckets outside the current scan.
     pub fn purge(&self, mut filter: impl FnMut(&K, &V) -> CompactPurge) -> bool {
         for lock in &self.buckets {
-            let mut bucket = lock.write().expect("compact bucket poisoned");
+            let mut bucket = lock.write();
             let mut index = 0;
             while let Some((key, value)) = bucket.slots.get(index).and_then(Option::as_ref) {
                 match filter(key, value) {
@@ -161,6 +237,25 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_lock_failure_leaves_fixed_values_and_recency_intact() {
+        let cache = FixedCompactCache::new(NonZeroUsize::MIN);
+        for key in 1..=8 {
+            cache.set(key, key * 10);
+        }
+        let wait = Duration::from_millis(2);
+        let writer = cache.bucket(&1).write();
+        assert_eq!(cache.get_with_timeout(&1, wait), Err(CompactLockTimeout));
+        assert_eq!(cache.peek_with_timeout(&1, wait), Err(CompactLockTimeout));
+        assert_eq!(cache.set_with_timeout(1, 99, wait), Err(CompactLockTimeout));
+        assert_eq!(cache.remove_with_timeout(&1, wait), Err(CompactLockTimeout));
+        drop(writer);
+        let reader = cache.bucket(&1).read();
+        assert_eq!(cache.get_with_timeout(&1, wait), Ok(Some(10)));
+        drop(reader);
+        assert_eq!(cache.set(9, 90), FixedCompactSet::Evicted(1, 10));
+    }
 
     #[test]
     fn purge_keeps_prior_removals_and_leaves_abort_and_unvisited_entries() {
