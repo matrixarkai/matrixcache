@@ -15955,7 +15955,13 @@ mod tests {
             assert!(cache.put_spillable_memory_chain(key.clone(), chain).unwrap());
             cache.set_capacity_for_tier(CacheTier::Memory, 0);
             assert!(cache.get_memory_chain(&key).is_none());
-            assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"parent");
+            let overlap = cache.chain_fills.join(&key);
+            let detached = cache.get_chain(&key).unwrap().unwrap();
+            assert_eq!(detached.parent().as_slice(), b"parent");
+            assert!(Arc::ptr_eq(&detached, &cache.get_chain(&key).unwrap().unwrap()));
+            assert!(cache.get_memory_chain(&key).is_none());
+            drop(overlap);
+            assert!(!Arc::ptr_eq(&detached, &cache.get_chain(&key).unwrap().unwrap()));
             assert!(matches!(cache.get_bytes_with_tier(&key), Err(CacheError::UnsupportedCodec(CACHE_CODEC_SLAB_CHAIN))));
             cache.set_capacity_for_tier(CacheTier::Memory, 256);
             cache.set_ssd_promotion_min_hits(2);
@@ -15991,8 +15997,12 @@ mod tests {
         assert_eq!(restored.children().map(SlabAllocation::as_slice).collect::<Vec<_>>(), [b"updated".as_slice(), b"first"]);
         assert!(cache.get_memory_chain(&key).is_none());
         assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO && ttl <= Duration::from_secs(60)));
+        let overlap = cache.chain_fills.join(&key);
+        let before_remove = cache.get_chain(&key).unwrap().unwrap();
         cache.remove(&key).unwrap();
         assert!(cache.get_chain(&key).unwrap().is_none());
+        assert_eq!(before_remove.parent().as_slice(), b"parent");
+        drop(overlap);
         assert_eq!(restored.parent().as_slice(), b"parent");
     }
 

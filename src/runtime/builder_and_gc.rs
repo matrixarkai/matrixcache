@@ -1208,6 +1208,22 @@ impl CacheInner {
         is_timed_cache_block(block) && !self.disk_index.contains_key(key)
     }
 
+    fn chain_read_from_upper_tiers(&self, key: &CacheKey) -> Result<ChainReadTier, CacheError> {
+        if !self.started {
+            return Err(CacheError::Stopped);
+        }
+        if self.entry_expired(key, CoarseClock::now_millis()) {
+            return Ok(ChainReadTier::Complete(None));
+        }
+        if let Some(resident) = self.memory.get(key) {
+            return Ok(ChainReadTier::Complete(resident.value.chain().cloned()));
+        }
+        if self.pmem.contains_key(key) {
+            return Ok(ChainReadTier::Complete(None));
+        }
+        Ok(ChainReadTier::Ssd)
+    }
+
     fn read_ssd_block(&self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
         self.read_ssd_block_with_cache_fill(key, true)
     }
