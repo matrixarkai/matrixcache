@@ -3309,8 +3309,8 @@ impl CacheInner {
     }
 
     fn demote_memory_victim(&mut self, key: &CacheKey, value: &MemoryPayload) -> bool {
-        if let MemoryPayload::Chain(value) = value {
-            return value.spill_to_ssd && self.demote_slab_chain(key, &value.chain);
+        if let Some((_, chain, spill_to_ssd)) = value.chain_payload() {
+            return spill_to_ssd && self.demote_slab_chain(key, chain);
         }
         if !self.eviction_handler_enabled || !self.demotion_is_worthwhile(key) {
             return false;

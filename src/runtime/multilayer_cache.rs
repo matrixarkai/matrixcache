@@ -1349,7 +1349,6 @@ impl CacheInner {
             let compatibility_copy = match &resident.value {
                 MemoryPayload::Heap(_) => None,
                 MemoryPayload::Slab(value) => value.shared.get().map(AsRef::as_ref),
-                MemoryPayload::Chain(value) => value.shared.get().map(AsRef::as_ref),
             };
             let children = resident.value.chain().into_iter()
                 .flat_map(|chain| chain.children().map(SlabAllocation::as_slice));
@@ -1399,7 +1398,7 @@ impl CacheInner {
         }
         Some(MemoryPayload::Slab(Box::new(SlabMemoryPayload {
             bytes: allocation.clone().into_bytes(),
-            allocation,
+            ownership: SlabMemoryOwnership::Slot(allocation),
             slot_bytes,
             shared: std::sync::OnceLock::new(),
         })))
@@ -2078,23 +2077,14 @@ impl IncomingCacheValue {
 enum MemoryPayload {
     Heap(Arc<[u8]>),
     Slab(Box<SlabMemoryPayload>),
-    Chain(Box<ChainedMemoryPayload>),
 }
 
-struct ChainedMemoryPayload {
-    chain: Arc<SlabAllocationChain>,
-    bytes: bytes::Bytes,
-    slot_bytes: usize,
-    shared: std::sync::OnceLock<Arc<[u8]>>,
-    spill_to_ssd: bool,
-}
-
-impl ChainedMemoryPayload {
-    fn new(chain: Arc<SlabAllocationChain>, shared: std::sync::OnceLock<Arc<[u8]>>, spill_to_ssd: bool) -> Self {
-        let slot_bytes = chain.total_slot_bytes();
-        let bytes = bytes::Bytes::from_owner(ChainParentView(Arc::clone(&chain)));
-        Self { chain, bytes, slot_bytes, shared, spill_to_ssd }
-    }
+enum SlabMemoryOwnership {
+    Slot(SlabAllocation),
+    Chain {
+        chain: Arc<SlabAllocationChain>,
+        spill_to_ssd: bool,
+    },
 }
 
 struct ChainParentView(Arc<SlabAllocationChain>);
@@ -2107,9 +2097,17 @@ impl AsRef<[u8]> for ChainParentView {
 
 struct SlabMemoryPayload {
     bytes: bytes::Bytes,
-    allocation: SlabAllocation,
+    ownership: SlabMemoryOwnership,
     slot_bytes: usize,
     shared: std::sync::OnceLock<Arc<[u8]>>,
+}
+
+impl SlabMemoryPayload {
+    fn from_chain(chain: Arc<SlabAllocationChain>, shared: std::sync::OnceLock<Arc<[u8]>>, spill_to_ssd: bool) -> Self {
+        let slot_bytes = chain.total_slot_bytes();
+        let bytes = bytes::Bytes::from_owner(ChainParentView(Arc::clone(&chain)));
+        Self { bytes, ownership: SlabMemoryOwnership::Chain { chain, spill_to_ssd }, slot_bytes, shared }
+    }
 }
 
 impl std::fmt::Debug for MemoryPayload {
@@ -2125,24 +2123,30 @@ impl AsRef<[u8]> for MemoryPayload {
         match self {
             Self::Heap(value) => value,
             Self::Slab(value) => &value.bytes,
-            Self::Chain(value) => &value.bytes,
         }
     }
 }
 
 impl MemoryPayload {
     fn chain(&self) -> Option<&Arc<SlabAllocationChain>> {
-        match self {
-            Self::Chain(value) => Some(&value.chain),
-            _ => None,
+        self.chain_payload().map(|(_, chain, _)| chain)
+    }
+
+    fn chain_payload(&self) -> Option<(&SlabMemoryPayload, &Arc<SlabAllocationChain>, bool)> {
+        let Self::Slab(value) = self else { return None };
+        if let SlabMemoryOwnership::Chain { chain, spill_to_ssd } = &value.ownership {
+            return Some((value, chain, *spill_to_ssd));
         }
+        None
     }
 
     fn allocations(&self) -> impl Iterator<Item = &SlabAllocation> {
         let parent = match self {
             Self::Heap(_) => None,
-            Self::Slab(value) => Some(&value.allocation),
-            Self::Chain(value) => Some(value.chain.parent()),
+            Self::Slab(value) => Some(match &value.ownership {
+                SlabMemoryOwnership::Slot(allocation) => allocation,
+                SlabMemoryOwnership::Chain { chain, .. } => chain.parent(),
+            }),
         };
         parent.into_iter().chain(self.chain().into_iter().flat_map(|chain| chain.children()))
     }
@@ -2155,7 +2159,6 @@ impl MemoryPayload {
         match self {
             Self::Heap(_) => 0,
             Self::Slab(value) => value.slot_bytes - value.bytes.len(),
-            Self::Chain(value) => value.slot_bytes - value.bytes.len(),
         }
     }
 
@@ -2163,7 +2166,6 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => value,
             Self::Slab(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
-            Self::Chain(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
         }
     }
 
@@ -2171,7 +2173,6 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => Arc::ptr_eq(value, candidate),
             Self::Slab(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
-            Self::Chain(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
         }
     }
 
@@ -2179,7 +2180,6 @@ impl MemoryPayload {
         match self {
             Self::Heap(value) => bytes::Bytes::from_owner(Arc::clone(value)),
             Self::Slab(value) => value.bytes.clone(),
-            Self::Chain(value) => value.bytes.clone(),
         }
     }
 }
@@ -9082,7 +9082,7 @@ impl MultiLayerCache {
                 && inner.retained_payload_admissible(key, charge, None)
             {
                 let started = Instant::now();
-                let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
+                let payload = MemoryPayload::Slab(Box::new(SlabMemoryPayload::from_chain(
                     Arc::clone(chain), std::sync::OnceLock::new(), true,
                 )));
                 inner.admit_memory_payload(key, payload, started);
@@ -9166,7 +9166,7 @@ impl MultiLayerCache {
             &key, CacheBlockKind::Other, extract_routing_slot(&key),
             chain.as_ref().len(), 0, CacheAdmissionReason::MemoryOnly,
         );
-        let value = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
+        let value = MemoryPayload::Slab(Box::new(SlabMemoryPayload::from_chain(
             Arc::new(chain), std::sync::OnceLock::new(), spill_to_ssd,
         )));
         let admitted = inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key);
@@ -9202,10 +9202,10 @@ impl MultiLayerCache {
             return Err(CacheError::NotFound);
         }
         let resident = inner.memory.get(key).ok_or(CacheError::NotFound)?;
-        let MemoryPayload::Chain(current) = &resident.value else {
+        let Some((current, current_chain, spill_to_ssd)) = resident.value.chain_payload() else {
             return Err(CacheError::ReplaceMismatch);
         };
-        if !Arc::ptr_eq(&current.chain, expected) {
+        if !Arc::ptr_eq(current_chain, expected) {
             return Err(CacheError::ReplaceMismatch);
         }
         if !inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
@@ -9223,8 +9223,8 @@ impl MultiLayerCache {
         }
         let next = Arc::new(next);
         let shared = current.shared.clone();
-        let payload = MemoryPayload::Chain(Box::new(ChainedMemoryPayload::new(
-            Arc::clone(&next), shared, current.spill_to_ssd,
+        let payload = MemoryPayload::Slab(Box::new(SlabMemoryPayload::from_chain(
+            Arc::clone(&next), shared, spill_to_ssd,
         )));
         let old_padding = resident.value.slot_padding_bytes();
         // A promoted chain may still have an SSD copy. Remove that version
