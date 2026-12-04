@@ -386,6 +386,7 @@ mod cold_tier_migration_tests {
         Mutex<AHashMap<String, Vec<u8>>>,
         Mutex<Option<PausedRead>>,
         bool,
+        AtomicBool,
     );
 
     #[derive(Debug)]
@@ -396,6 +397,10 @@ mod cold_tier_migration_tests {
 
     impl SsdBlockStore for ReclaimingStore {
         fn has_authoritative_recovery_inventory(&self) -> bool {
+            self.2
+        }
+
+        fn supports_atomic_block_replacement(&self) -> bool {
             self.2
         }
 
@@ -428,6 +433,9 @@ mod cold_tier_migration_tests {
         }
 
         fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
+            if self.3.swap(false, Ordering::Relaxed) {
+                return Err(CacheError::Io(std::io::Error::other("injected SSD put failure")));
+            }
             self.0.lock().unwrap().insert(key.to_owned(), value);
             Ok(())
         }
@@ -461,7 +469,7 @@ mod cold_tier_migration_tests {
     #[test]
     fn authoritative_external_inventory_recovers_spilled_chain_without_file_mirrors() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(ReclaimingStore(Mutex::default(), Mutex::default(), true));
+        let store = Arc::new(ReclaimingStore(Mutex::default(), Mutex::default(), true, AtomicBool::default()));
         let open = || {
             let cache = MultiLayerCache::try_with_ssd_store(
                 CacheOptions::new(256, 0, 4096).with_ssd_paths([dir.path().to_path_buf()]),
@@ -481,6 +489,14 @@ mod cold_tier_migration_tests {
             let chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
             assert!(cache.put_spillable_memory_chain(key.clone(), chain).unwrap());
             cache.set_capacity_for_tier(CacheTier::Memory, 0);
+            store.3.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                cache.refresh_ssd_ttl(&key, Duration::from_secs(120)),
+                Err(CacheError::Io(_))
+            ));
+            assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl <= Duration::from_secs(60)));
+            assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"parent");
+            assert!(cache.refresh_ssd_ttl(&key, Duration::from_secs(120)).unwrap());
             let inner = cache.inner.read().unwrap();
             assert!(!inner.disk_dir.join(CACHE_MANIFEST_NAME).exists());
             assert!(!inner.disk_path(&key).exists());
@@ -488,7 +504,13 @@ mod cold_tier_migration_tests {
         let (cache, _, _) = open();
         assert_eq!(cache.recover_disk_index().unwrap().recovered_files, 1);
         assert_eq!(cache.get_chain(&key).unwrap().unwrap().parent().as_slice(), b"parent");
-        assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl <= Duration::from_secs(60)));
+        assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| {
+            ttl > Duration::from_secs(60) && ttl <= Duration::from_secs(120)
+        }));
+        assert!(cache.refresh_ssd_ttl(&key, Duration::ZERO).unwrap());
+        let (cache, _, _) = open();
+        assert_eq!(cache.recover_disk_index().unwrap().recovered_files, 1);
+        assert_eq!(cache.remaining_ttl(&key).unwrap(), None);
         cache.remove(&key).unwrap();
         assert_eq!(cache.recover_disk_index().unwrap().recovered_files, 0);
         assert!(!cache.inner.read().unwrap().disk_dir.join(CACHE_MANIFEST_NAME).exists());
