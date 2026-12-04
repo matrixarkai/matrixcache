@@ -133,6 +133,8 @@ pub struct SlabChainChild {
     allocation: SlabAllocation,
 }
 
+const SLAB_CHAIN_CHECKPOINT_MAGIC: &[u8; 8] = b"MXCHAIN1";
+
 /// An atomic child edit for a keyed DRAM chain.
 pub enum SlabChainEdit<'a> {
     Push { required_bytes: usize, payload: &'a [u8] },
@@ -148,6 +150,26 @@ impl SlabChainChild {
 }
 
 impl SlabAllocationChain {
+    fn checkpoint(&self, deadline: Option<u64>) -> Result<Vec<u8>, CacheError> {
+        let slots = std::iter::once(&self.parent).chain(&self.children);
+        let bytes = slots.clone().try_fold(20usize, |size, slot| {
+            size.checked_add(8)?.checked_add(slot.as_slice().len())
+        }).ok_or(CacheError::CapacityExceeded)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(bytes).map_err(|_| CacheError::CapacityExceeded)?;
+        output.extend_from_slice(SLAB_CHAIN_CHECKPOINT_MAGIC);
+        output.extend_from_slice(&deadline.unwrap_or(0).to_le_bytes());
+        for slot in slots {
+            let requested = slot.0.allocation.requested_bytes as u32;
+            let payload = slot.as_slice();
+            output.extend_from_slice(&requested.to_le_bytes());
+            output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            output.extend_from_slice(payload);
+        }
+        output.extend_from_slice(&crc32c::crc32c(&output).to_le_bytes());
+        Ok(output)
+    }
+
     fn edited(&self, edit: SlabChainEdit<'_>) -> Result<(Self, Option<SlabAllocation>), CacheError> {
         let mut next = Self {
             arena: SlabArena { state: Arc::clone(&self.arena.state) },
@@ -297,6 +319,30 @@ impl Drop for SlabSlot {
 }
 
 impl SlabArena {
+    fn restore_chain_checkpoint(&self, pool: usize, mut records: &[u8]) -> Result<SlabAllocationChain, CacheError> {
+        fn take_record<'a>(input: &mut &'a [u8]) -> Result<(usize, &'a [u8]), CacheError> {
+            let invalid = || CacheError::CorruptBlock("invalid slab chain record".into());
+            let (header, rest) = input.split_at_checked(8).ok_or_else(invalid)?;
+            let requested = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+            let length = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+            if requested < length || requested > SlabSizeClasses::SLAB_BYTES {
+                return Err(invalid());
+            }
+            let (payload, tail) = rest.split_at_checked(length).ok_or_else(invalid)?;
+            *input = tail;
+            Ok((requested, payload))
+        }
+        let (requested, payload) = take_record(&mut records)?;
+        let mut chain = self.allocate_chain(pool, requested, payload)?;
+        // The checkpoint stores children oldest-first so each push restores the same order.
+        while !records.is_empty() {
+            let (requested, payload) = take_record(&mut records)?;
+            let child = chain.allocate_child(requested, payload)?;
+            chain.push(child)?;
+        }
+        Ok(chain)
+    }
+
     fn draining_slab_indices(&self) -> Vec<usize> {
         self.state.lock().expect("slab arena lock poisoned")
             .slabs.iter().enumerate()

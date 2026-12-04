@@ -15931,6 +15931,52 @@ mod tests {
     }
 
     #[test]
+    fn keyed_slab_chain_checkpoints_restore_slots_order_and_deadlines() {
+        fn open() -> (MultiLayerCache, Arc<SlabArena>, usize) {
+            let cache = MultiLayerCache::with_options(CacheOptions::new(1024, 0, 0));
+            let capacity = 3 * SlabSizeClasses::SLAB_BYTES;
+            let arena = Arc::new(SlabArena::new(capacity));
+            let classes = SlabSizeClasses::from_sizes([72, 128, 256]).unwrap();
+            let pool = arena.add_pool("chains", capacity, classes).unwrap();
+            cache.set_memory_slab_pool(Arc::clone(&arena), pool).unwrap();
+            (cache, arena, pool)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.checkpoint");
+        let key = CacheKey::string(0, "chain");
+        {
+            let (cache, arena, pool) = open();
+            cache.set_default_ttl(Duration::from_secs(60));
+            let mut chain = arena.allocate_chain(pool, 64, b"parent").unwrap();
+            let first = chain.allocate_child(90, b"first").unwrap();
+            let second = chain.allocate_child(200, b"second").unwrap();
+            chain.push(first).unwrap();
+            chain.push(second).unwrap();
+            assert!(cache.put_memory_chain(key.clone(), chain).unwrap());
+            std::fs::write(&path, cache.checkpoint_memory_chain(&key).unwrap().unwrap()).unwrap();
+        }
+        let (cache, _, _) = open();
+        let checkpoint = std::fs::read(&path).unwrap();
+        assert!(cache.restore_memory_chain(key.clone(), &checkpoint).unwrap());
+        let restored = cache.get_memory_chain(&key).unwrap();
+        assert_eq!(restored.parent().as_slice(), b"parent");
+        assert_eq!(restored.children().map(|child| child.as_slice()).collect::<Vec<_>>(), [b"second".as_slice(), b"first"]);
+        assert_eq!(cache.charged_dram_bytes(), 72 + 128 + 256);
+        assert!(cache.remaining_ttl(&key).unwrap().is_some_and(|ttl| ttl > Duration::ZERO && ttl <= Duration::from_secs(60)));
+
+        let mut corrupt = checkpoint.clone();
+        corrupt[24] ^= 1;
+        assert!(matches!(cache.restore_memory_chain(key.clone(), &corrupt), Err(CacheError::CorruptBlock(_))));
+        assert!(Arc::ptr_eq(&restored, &cache.get_memory_chain(&key).unwrap()));
+        let mut expired = checkpoint;
+        expired[8..16].copy_from_slice(&1_u64.to_le_bytes());
+        let checksum_at = expired.len() - 4;
+        let checksum = crc32c::crc32c(&expired[..checksum_at]);
+        expired[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
+        assert!(!cache.restore_memory_chain(CacheKey::string(0, "expired"), &expired).unwrap());
+    }
+
+    #[test]
     fn keyed_slab_chain_edits_are_guarded_and_keep_older_views() {
         let cache = MultiLayerCache::with_options(CacheOptions::new(216, 0, 0));
         let capacity = SlabSizeClasses::SLAB_BYTES;

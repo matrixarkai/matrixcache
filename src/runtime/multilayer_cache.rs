@@ -8911,10 +8911,72 @@ impl MultiLayerCache {
     /// Every slot counts toward the DRAM budget. Ordinary byte reads return the
     /// parent payload and owning byte views also retain the attached children.
     pub fn put_memory_chain(&self, key: CacheKey, chain: SlabAllocationChain) -> Result<bool, CacheError> {
+        self.put_memory_chain_with_deadline(key, chain, None)
+    }
+
+    /// Return a versioned, checksummed checkpoint for this DRAM chain.
+    /// Save it under the original key in the caller's durable store.
+    pub fn checkpoint_memory_chain(&self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
+        let (chain, deadline) = {
+            let inner = self.inner.read().expect("cache lock poisoned");
+            if !inner.started {
+                return Err(CacheError::Stopped);
+            }
+            let Some(chain) = inner.memory.get(key).and_then(|resident| resident.value.chain()) else {
+                return Ok(None);
+            };
+            let now = CoarseClock::now_millis();
+            let deadline = match inner.expiries.get(key) {
+                Some(expiry) if *expiry <= now => return Ok(None),
+                Some(expiry) => ssd_write_deadline(*expiry - now),
+                None => None,
+            };
+            (Arc::clone(chain), deadline)
+        };
+        chain.checkpoint(deadline).map(Some)
+    }
+
+    /// Restore a checkpoint under its original key. Expired checkpoints return false.
+    /// The new chain uses the configured DRAM slab pool.
+    pub fn restore_memory_chain(&self, key: CacheKey, checkpoint: &[u8]) -> Result<bool, CacheError> {
+        let invalid = || CacheError::CorruptBlock("invalid slab chain checkpoint".into());
+        let Some((body, checksum)) = checkpoint.len().checked_sub(4).and_then(|end| checkpoint.split_at_checked(end)) else {
+            return Err(invalid());
+        };
+        if body.len() < 24 || !body.starts_with(SLAB_CHAIN_CHECKPOINT_MAGIC)
+            || crc32c::crc32c(body) != u32::from_le_bytes(checksum.try_into().unwrap())
+        {
+            return Err(invalid());
+        }
+        let deadline = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        if deadline != 0 && deadline <= unix_epoch_millis() {
+            return Ok(false);
+        }
+        let (arena, pool) = {
+            let inner = self.inner.read().expect("cache lock poisoned");
+            if !inner.started {
+                return Err(CacheError::Stopped);
+            }
+            let (arena, pool) = inner.memory_slab_pool.as_ref()
+                .ok_or_else(|| CacheError::InvalidConfig("chain restore requires a DRAM slab pool".into()))?;
+            (Arc::clone(arena), *pool)
+        };
+        let chain = arena.restore_chain_checkpoint(pool, &body[16..])?;
+        self.put_memory_chain_with_deadline(key, chain, Some(deadline))
+    }
+
+    fn put_memory_chain_with_deadline(
+        &self, key: CacheKey, chain: SlabAllocationChain, deadline: Option<u64>,
+    ) -> Result<bool, CacheError> {
         let started = Instant::now();
         let mut inner = self.inner.write().expect("cache lock poisoned");
         if !inner.started {
             return Err(CacheError::Stopped);
+        }
+        let remaining = deadline.filter(|&deadline| deadline != 0)
+            .map(|deadline| deadline.saturating_sub(unix_epoch_millis()));
+        if remaining == Some(0) {
+            return Ok(false);
         }
         if inner.pmem_capacity_bytes != 0 || inner.ssd_capacity_bytes != 0
             || !inner.memory_slab_pool.as_ref().is_some_and(|(arena, pool)| {
@@ -8936,6 +8998,13 @@ impl MultiLayerCache {
             Arc::new(chain), std::sync::OnceLock::new(),
         )));
         let admitted = inner.admit_memory_payload(&key, value, started) && inner.memory.contains_key(&key);
+        if admitted && deadline.is_some() {
+            if let Some(remaining) = remaining {
+                inner.set_entry_expiry(&key, remaining, CoarseClock::now_millis());
+            } else {
+                inner.forget_expiry(&key);
+            }
+        }
         inner.record_put_latency(started);
         drop(inner);
         self.drain_eviction_records();
