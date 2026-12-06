@@ -56,6 +56,9 @@ include!("runtime/slab_arena.rs");
 #[path = "runtime/object_cache.rs"]
 mod object_cache;
 pub use object_cache::{ObjectCache, ObjectCacheError, ObjectCacheStats, ShardedObjectCache};
+#[path = "runtime/compact_cache.rs"]
+mod compact_cache;
+pub use compact_cache::{FixedCompactCache, FixedCompactSet};
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
