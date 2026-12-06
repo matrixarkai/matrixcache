@@ -235,6 +235,20 @@ struct ObjectShard<T>(ObjectCache<T>);
 pub struct ShardedObjectCache<T> {
     shards: Vec<ObjectShard<T>>,
     hash: RandomState,
+    seeds: [u64; 4],
+}
+
+fn shard_budget(budget: NonZeroUsize, count: usize, index: usize) -> NonZeroUsize {
+    let share = budget.get() / count + usize::from(index < budget.get() % count);
+    NonZeroUsize::new(share).expect("nonzero shard budget")
+}
+
+fn object_shard_hash([a, b, c, d]: [u64; 4]) -> RandomState {
+    RandomState::with_seeds(a, b, c, d)
+}
+
+fn shard_index(hash: &RandomState, count: usize, key: &CacheKey) -> usize {
+    (hash.hash_one(key) % count as u64) as usize
 }
 
 impl<T> ShardedObjectCache<T> {
@@ -249,26 +263,24 @@ impl<T> ShardedObjectCache<T> {
         if count > max_entries.get() || count > max_bytes.get() {
             return Err(ObjectCacheError::TooManyShards);
         }
-        let share = |budget: NonZeroUsize, index| {
-            NonZeroUsize::new(budget.get() / count + usize::from(index < budget.get() % count))
-                .expect("nonzero shard budget")
-        };
+        let entropy = RandomState::new();
+        let seeds = std::array::from_fn(|index| entropy.hash_one(index));
         Ok(Self {
             shards: (0..count)
                 .map(|index| {
                     ObjectShard(ObjectCache::new(
-                        share(max_entries, index),
-                        share(max_bytes, index),
+                        shard_budget(max_entries, count, index),
+                        shard_budget(max_bytes, count, index),
                     ))
                 })
                 .collect(),
-            hash: RandomState::new(),
+            hash: object_shard_hash(seeds),
+            seeds,
         })
     }
 
     fn shard(&self, key: &CacheKey) -> &ObjectCache<T> {
-        let index = (self.hash.hash_one(key) % self.shards.len() as u64) as usize;
-        &self.shards[index].0
+        &self.shards[shard_index(&self.hash, self.shards.len(), key)].0
     }
 
     /// Looks up a live object and updates its shard's eviction order.
