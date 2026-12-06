@@ -53,6 +53,9 @@ include!("core/concurrency_stats.rs");
 include!("runtime/allocators_executors.rs");
 include!("runtime/slab_size_classes.rs");
 include!("runtime/slab_arena.rs");
+#[path = "runtime/object_cache.rs"]
+mod object_cache;
+pub use object_cache::{ObjectCache, ObjectCacheError, ObjectCacheStats, ShardedObjectCache};
 #[path = "runtime/compact_cache.rs"]
 mod compact_cache;
 pub use compact_cache::{FixedCompactCache, FixedCompactSet};

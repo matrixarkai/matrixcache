@@ -37,6 +37,45 @@ jobs:
       - name: Build
         run: cargo build --all-targets --locked
 
+      - name: Queue stop drains every accepted writeback
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p "$RUNNER_TEMP/queue-stop-controls"
+          count=0
+          for backend in default compatibility; do
+            features=()
+            if [ "$backend" = compatibility ]; then
+              features=(--no-default-features)
+            fi
+            for round in {1..8}; do
+              for t in \
+                tests::stop_flushes_all_queued_writeback_jobs \
+                tests::stopping_writeback_worker_flushes_more_than_one_batch
+              do
+                log="$RUNNER_TEMP/queue-stop-controls/$backend-$round-$count.log"
+                cargo test --locked --lib "${features[@]}" "$t" \
+                  -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+                [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+                [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+                [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+                [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+                [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+                [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+                count=$((count + 1))
+              done
+            done
+          done
+          [ "$count" = 32 ]
+      - name: Retain queue stop controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: queue-stop-controls
+          path: ${{ runner.temp }}/queue-stop-controls/
+          if-no-files-found: error
       - name: Test (default / RocksDB SSD backend)
         run: cargo test --locked
 

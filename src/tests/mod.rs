@@ -25032,6 +25032,28 @@ mod tests {
         assert!(cache.stats().async_writeback_drained >= 1);
     }
 
+    fn queue_writebacks_before_worker_exit(cache: &MultiLayerCache, keys: &[CacheKey]) {
+        assert!(keys.len() > 2);
+        assert!(cache.stop_async_writeback_worker());
+        for key in keys {
+            cache.enqueue_async_writeback(key.clone(), b"value".to_vec()).unwrap();
+        }
+        let pending = cache.inner.read().unwrap();
+        assert_eq!(pending.async_writeback_queue.len(), keys.len());
+        assert!(cache.start_async_writeback_worker(1, Duration::from_millis(60_000)));
+        cache
+            .async_writeback_worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .stop
+            .store(true, Ordering::Relaxed);
+        // The owner guard prevents draining before the stop request. Once it
+        // releases, the worker can finish at most one ordinary and one exit job.
+        assert_eq!(pending.async_writeback_queue.len(), keys.len());
+    }
+
     // shared-corpus: storage_cache_eviction
     #[test]
     fn stop_flushes_all_queued_writeback_jobs() {
@@ -25043,9 +25065,7 @@ mod tests {
         let keys = (0..16)
             .map(|index| CacheKey::string(9, &format!("pending-{index}")))
             .collect::<Vec<_>>();
-        for key in &keys {
-            cache.enqueue_async_writeback(key.clone(), b"value".to_vec()).unwrap();
-        }
+        queue_writebacks_before_worker_exit(&cache, &keys);
         assert!(cache.async_writeback_queue_depth() > 1);
         assert!(cache.stop());
         assert_eq!(cache.async_writeback_queue_depth(), 0);
@@ -25067,9 +25087,7 @@ mod tests {
         let keys = (0..16)
             .map(|index| CacheKey::string(9, &format!("direct-stop-{index}")))
             .collect::<Vec<_>>();
-        for key in &keys {
-            cache.enqueue_async_writeback(key.clone(), b"value".to_vec()).unwrap();
-        }
+        queue_writebacks_before_worker_exit(&cache, &keys);
         assert!(cache.async_writeback_queue_depth() > 1);
         assert!(cache.stop_async_writeback_worker());
         assert_eq!(cache.async_writeback_queue_depth(), 0);
