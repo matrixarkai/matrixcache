@@ -33,6 +33,7 @@ fn resident_hits_clone_the_handle_without_allocating() {
     for _ in 0..128 {
         for (key, value) in keys.iter().zip(1..=8) {
             assert_eq!(cache.get(key).as_deref(), Some(&value));
+            assert_eq!(cache.inspect(key).as_deref(), Some(&value));
         }
     }
     let stats = region.change();
