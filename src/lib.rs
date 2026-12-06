@@ -53,6 +53,9 @@ include!("core/concurrency_stats.rs");
 include!("runtime/allocators_executors.rs");
 include!("runtime/slab_size_classes.rs");
 include!("runtime/slab_arena.rs");
+#[path = "runtime/object_cache.rs"]
+mod object_cache;
+pub use object_cache::{ObjectCache, ObjectCacheError, ObjectCacheStats};
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
