@@ -3550,8 +3550,13 @@ impl CacheKeyOrder {
     /// or the metadata map passes that same handle here, and the order stores
     /// it rather than allocating a second copy of the key.
     pub(crate) fn push_back_if_absent_shared(&mut self, key: Arc<CacheKey>) {
-        if self.index.contains_key(key.as_ref()) {
-            return;
+        self.track_shared(key);
+    }
+
+    /// Returns the order slot, valid until this key is removed.
+    pub(crate) fn track_shared(&mut self, key: Arc<CacheKey>) -> u32 {
+        if let Some(&node) = self.index.get(key.as_ref()) {
+            return node;
         }
         let node = self.alloc(Arc::clone(&key));
         self.link_back(node);
@@ -3564,6 +3569,7 @@ impl CacheKeyOrder {
         // honours the insertion spec, because this is a new entry and that is
         // exactly the case the spec governs.
         self.link_access_insert(node);
+        node
     }
 
     /// Every handle this order holds, in no particular order.
@@ -3624,7 +3630,7 @@ impl CacheKeyOrder {
         true
     }
 
-    fn move_known_to_back(&mut self, node: u32) {
+    pub(crate) fn move_known_to_back(&mut self, node: u32) {
         if node == self.tail {
             return;
         }

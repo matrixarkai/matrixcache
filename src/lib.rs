@@ -55,7 +55,10 @@ include!("runtime/slab_size_classes.rs");
 include!("runtime/slab_arena.rs");
 #[path = "runtime/object_cache.rs"]
 mod object_cache;
-pub use object_cache::{ObjectCache, ObjectCacheError, ObjectCacheStats};
+pub use object_cache::{
+    ObjectCache, ObjectCacheError, ObjectCacheMemoryPolicy, ObjectCacheMemoryWorker,
+    ObjectCacheRssPolicy, ObjectCacheStats, ShardedObjectCache,
+};
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
