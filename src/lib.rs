@@ -58,7 +58,7 @@ mod object_cache;
 pub use object_cache::{ObjectCache, ObjectCacheError, ObjectCacheStats, ShardedObjectCache};
 #[path = "runtime/compact_cache.rs"]
 mod compact_cache;
-pub use compact_cache::{CompactPurge, FixedCompactCache, FixedCompactSet};
+pub use compact_cache::{CompactLockTimeout, CompactPurge, FixedCompactCache, FixedCompactSet};
 #[path = "runtime/variable_compact_cache.rs"]
 mod variable_compact_cache;
 pub use variable_compact_cache::{VariableCompactCache, VariableCompactError, VariableCompactSet};
