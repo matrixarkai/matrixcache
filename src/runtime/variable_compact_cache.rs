@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+use crate::CompactPurge;
 use ahash::RandomState;
 use std::hash::Hash;
 use std::mem::size_of;
@@ -48,6 +49,11 @@ impl<K: Eq> Bucket<K> {
         self.entries.len() * Self::ENTRY_COST + self.bytes.len()
     }
 
+    fn payload(&self, entry: &Entry<K>) -> &[u8] {
+        let start = usize::from(entry.offset);
+        &self.bytes[start..start + usize::from(entry.size)]
+    }
+
     fn copy_out(
         &self,
         index: usize,
@@ -59,8 +65,7 @@ impl<K: Eq> Bucket<K> {
             let destination = output
                 .get_mut(..size)
                 .ok_or(VariableCompactError::OutputTooSmall { needed: size })?;
-            let start = usize::from(entry.offset);
-            destination.copy_from_slice(&self.bytes[start..start + size]);
+            destination.copy_from_slice(self.payload(entry));
         }
         Ok(size)
     }
@@ -212,11 +217,59 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
         bucket.remove(index);
         Ok(Some(size))
     }
+
+    /// Filters entries from most to least recent within each bucket.
+    ///
+    /// Returns false if the filter aborts. Earlier removals remain in effect.
+    /// The filter runs under the bucket's write lock and must not call back
+    /// into this cache. Other threads may access buckets outside the current scan.
+    pub fn purge(&self, mut filter: impl FnMut(&K, &[u8]) -> CompactPurge) -> bool {
+        for lock in &self.buckets {
+            let mut bucket = lock.write().expect("compact bucket poisoned");
+            let mut index = 0;
+            while let Some(entry) = bucket.entries.get(index) {
+                match filter(&entry.key, bucket.payload(entry)) {
+                    CompactPurge::Keep => index += 1,
+                    CompactPurge::Remove => bucket.remove(index),
+                    CompactPurge::Abort => return false,
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purge_preserves_payloads_when_adjacent_removals_move_data() {
+        let cache = VariableCompactCache::new(NonZeroUsize::MIN, NonZeroU8::new(64).unwrap());
+        for key in 1..=4u32 {
+            cache.set(key, &[key as u8; 8]).unwrap();
+        }
+        let mut visited = Vec::new();
+        assert!(!cache.purge(|&key, value| {
+            assert_eq!(value, &[key as u8; 8]);
+            visited.push(key);
+            match key {
+                4 | 2 => CompactPurge::Remove,
+                1 => CompactPurge::Abort,
+                _ => CompactPurge::Keep,
+            }
+        }));
+        assert_eq!(visited, [4, 3, 2, 1]);
+        let mut output = [0; 8];
+        for key in [1, 3] {
+            assert_eq!(cache.peek_into(&key, &mut output), Ok(Some(8)));
+            assert_eq!(output, [key as u8; 8]);
+        }
+        assert_eq!(cache.peek_into(&2, &mut output), Ok(None));
+        assert_eq!(cache.peek_into(&4, &mut output), Ok(None));
+        assert!(cache.purge(|_, _| CompactPurge::Remove));
+        assert_eq!(cache.peek_into(&1, &mut output), Ok(None));
+    }
 
     #[test]
     fn growth_evicts_multiple_old_entries_and_keeps_exact_survivors() {
