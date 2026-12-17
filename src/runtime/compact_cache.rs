@@ -141,27 +141,37 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
         &self,
         bucket_count: NonZeroUsize,
     ) -> (Option<Self>, CompactResize) {
-        if bucket_count.get() == self.buckets.len() {
-            return (
-                None,
-                CompactResize {
-                    retained: self
-                        .buckets
-                        .iter()
-                        .map(|bucket| bucket.read().slots.iter().flatten().count())
-                        .sum(),
-                    evicted: 0,
-                },
-            );
-        }
-        let mut replacement = Self::new(bucket_count);
-        replacement.hash = self.hash.clone();
+        let replacement = self.prepare_resize(bucket_count);
+        let outcome = self.populate_resize(replacement.as_ref());
+        (replacement, outcome)
+    }
+
+    pub(super) fn prepare_resize(&self, bucket_count: NonZeroUsize) -> Option<Self> {
+        (bucket_count.get() != self.buckets.len()).then(|| {
+            let mut replacement = Self::new(bucket_count);
+            replacement.hash = self.hash.clone();
+            replacement
+        })
+    }
+
+    pub(super) fn populate_resize(&self, replacement: Option<&Self>) -> CompactResize {
+        let Some(replacement) = replacement else {
+            return CompactResize {
+                retained: self
+                    .buckets
+                    .iter()
+                    .map(|bucket| bucket.read().slots.iter().flatten().count())
+                    .sum(),
+                evicted: 0,
+            };
+        };
         let mut outcome = CompactResize {
             retained: 0,
             evicted: 0,
         };
         for bucket in &self.buckets {
-            for &(key, value) in bucket.read().slots.iter().rev().flatten() {
+            let slots = bucket.read().slots;
+            for (key, value) in slots.into_iter().rev().flatten() {
                 if matches!(replacement.set(key, value), FixedCompactSet::Evicted(_, _)) {
                     outcome.evicted += 1;
                 } else {
@@ -169,7 +179,7 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
                 }
             }
         }
-        (Some(replacement), outcome)
+        outcome
     }
 
     fn bucket(&self, key: &K) -> &RwLock<Bucket<K, V>> {
