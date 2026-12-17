@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use crate::{CacheKey, CacheKeyOrder};
+use crate::{CacheError, CacheKey, CacheKeyOrder};
 use ahash::{AHashMap, RandomState};
 use smallvec::SmallVec;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, RwLock};
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[path = "object_checkpoint.rs"]
@@ -31,6 +34,173 @@ pub struct ObjectCacheStats {
     pub bytes: usize,
 }
 
+/// Entry-limit adjustments based on caller-supplied available-memory samples.
+#[derive(Debug, Clone)]
+pub struct ObjectCacheMemoryPolicy {
+    free_bytes: RangeInclusive<usize>,
+    entries: RangeInclusive<NonZeroUsize>,
+    shrink_by: NonZeroUsize,
+    grow_by: NonZeroUsize,
+}
+
+impl ObjectCacheMemoryPolicy {
+    /// Creates a bounded policy. Both ends of the free-memory range are stable.
+    /// Returns None if either range is reversed.
+    pub fn new(
+        free_bytes: RangeInclusive<usize>,
+        entries: RangeInclusive<NonZeroUsize>,
+        shrink_by: NonZeroUsize,
+        grow_by: NonZeroUsize,
+    ) -> Option<Self> {
+        if free_bytes.is_empty() || entries.is_empty() {
+            return None;
+        }
+        Some(Self {
+            free_bytes,
+            entries,
+            shrink_by,
+            grow_by,
+        })
+    }
+
+    fn target(&self, free_bytes: usize, current: usize) -> Option<NonZeroUsize> {
+        let min = self.entries.start().get();
+        let max = self.entries.end().get();
+        let target = if free_bytes < *self.free_bytes.start() {
+            current
+                .saturating_sub(self.shrink_by.get())
+                .max(min)
+                .min(current)
+        } else if free_bytes > *self.free_bytes.end() {
+            current
+                .saturating_add(self.grow_by.get())
+                .min(max)
+                .max(current)
+        } else {
+            current
+        };
+        (target != current).then(|| NonZeroUsize::new(target).expect("nonzero policy bounds"))
+    }
+}
+
+/// Adjusts typed-cache entry limits using process RSS and average resident charge.
+#[derive(Debug, Clone)]
+pub struct ObjectCacheRssPolicy {
+    rss_bytes: RangeInclusive<usize>,
+    max_entries: NonZeroUsize,
+    min_budget_percent: u8,
+}
+
+impl ObjectCacheRssPolicy {
+    /// Configures the RSS range, entry ceiling, and minimum percentage of the byte budget.
+    pub fn new(
+        rss_bytes: RangeInclusive<usize>,
+        max_entries: NonZeroUsize,
+        min_budget_percent: u8,
+    ) -> Option<Self> {
+        if rss_bytes.is_empty() || min_budget_percent > 100 {
+            return None;
+        }
+        Some(Self {
+            rss_bytes,
+            max_entries,
+            min_budget_percent,
+        })
+    }
+
+    fn target(
+        &self,
+        rss: usize,
+        resident: ObjectCacheStats,
+        current: usize,
+        byte_budget: usize,
+        min_entries: usize,
+    ) -> Option<NonZeroUsize> {
+        let ceiling = self.max_entries.get();
+        if resident.entries == 0
+            || (resident.bytes < byte_budget / 2
+                && resident.entries < ceiling / 2
+                && resident.entries < current)
+        {
+            return None;
+        }
+        let average = resident.bytes / resident.entries;
+        let size_limit = byte_budget / average;
+        let mut target = size_limit;
+        if rss > *self.rss_bytes.end() {
+            let shrink = ((rss - self.rss_bytes.end()) / average).min(resident.entries - 1);
+            target = target.min(resident.entries - shrink);
+        } else if rss < *self.rss_bytes.start() {
+            let room = (self.rss_bytes.start() - rss) / average;
+            target = target.min(resident.entries.saturating_add(room));
+        }
+        let percent = usize::from(self.min_budget_percent);
+        let floor_bytes =
+            (byte_budget / 100) * percent + ((byte_budget % 100) * percent).div_ceil(100);
+        let floor = floor_bytes.div_ceil(average).min(size_limit);
+        let target = target.max(floor).min(ceiling).max(min_entries);
+        if (target < current && resident.entries >= target)
+            || (target > current && resident.entries == current)
+        {
+            NonZeroUsize::new(target)
+        } else {
+            None
+        }
+    }
+}
+
+/// Periodic typed-cache maintenance. Dropping the handle stops the worker.
+#[must_use = "keep the worker handle alive to continue memory sampling"]
+#[derive(Debug)]
+pub struct ObjectCacheMemoryWorker {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ObjectCacheMemoryWorker {
+    fn start<C: Send + Sync + 'static>(
+        cache: &Arc<C>,
+        interval: Duration,
+        mut sample: impl FnMut() -> Option<usize> + Send + 'static,
+        mut adjust: impl FnMut(&C, usize) + Send + 'static,
+    ) -> Result<Self, CacheError> {
+        let interval = interval.max(Duration::from_millis(1));
+        let cache = Arc::downgrade(cache);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("matrixcache-object-memory".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let Some(cache) = cache.upgrade() else { break };
+                    if let Some(bytes) = sample() {
+                        if !worker_stop.load(Ordering::Acquire) {
+                            adjust(&cache, bytes);
+                        }
+                    }
+                    drop(cache);
+                    thread::park_timeout(interval);
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for ObjectCacheMemoryWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            if thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
 struct Entry<T> {
     object: Arc<T>,
     bytes: usize,
@@ -47,6 +217,8 @@ struct State<T> {
     entries: AHashMap<Arc<CacheKey>, Entry<T>>,
     order: CacheKeyOrder,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl<T> State<T> {
@@ -55,6 +227,29 @@ impl<T> State<T> {
         self.order.remove(key);
         self.bytes -= entry.bytes;
         Some(entry)
+    }
+
+    fn evict_oldest(&mut self) -> Arc<T> {
+        let key = self
+            .order
+            .pop_front_shared()
+            .expect("nonempty eviction order");
+        let entry = self.entries.remove(key.as_ref()).expect("ordered object");
+        self.bytes -= entry.bytes;
+        entry.object
+    }
+
+    fn set_limits(
+        &mut self,
+        max_entries: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+        discarded: &mut SmallVec<[Arc<T>; 4]>,
+    ) {
+        self.max_entries = max_entries.get();
+        self.max_bytes = max_bytes.get();
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            discarded.push(self.evict_oldest());
+        }
     }
 }
 
@@ -65,8 +260,6 @@ impl<T> State<T> {
 /// remains valid after removal, replacement, expiration, or eviction.
 pub struct ObjectCache<T> {
     state: RwLock<State<T>>,
-    max_entries: usize,
-    max_bytes: usize,
 }
 
 impl<T> ObjectCache<T> {
@@ -77,9 +270,9 @@ impl<T> ObjectCache<T> {
                 entries: AHashMap::new(),
                 order: CacheKeyOrder::new(),
                 bytes: 0,
+                max_entries: max_entries.get(),
+                max_bytes: max_bytes.get(),
             }),
-            max_entries: max_entries.get(),
-            max_bytes: max_bytes.get(),
         }
     }
 
@@ -145,11 +338,11 @@ impl<T> ObjectCache<T> {
         ttl: Option<Duration>,
         replace: bool,
     ) -> Result<Option<Arc<T>>, (ObjectCacheError, Arc<T>)> {
-        if bytes > self.max_bytes {
-            return Err((ObjectCacheError::TooLarge, object));
-        }
         let mut discarded: SmallVec<[Arc<T>; 4]> = SmallVec::new();
         let mut state = self.state.write().expect("object cache poisoned");
+        if bytes > state.max_bytes {
+            return Err((ObjectCacheError::TooLarge, object));
+        }
         let now = Instant::now();
         let expires = match ttl {
             Some(ttl) => match now.checked_add(ttl) {
@@ -177,16 +370,8 @@ impl<T> ObjectCache<T> {
                 None
             }
         });
-        while state.entries.len() >= self.max_entries || state.bytes > self.max_bytes - bytes {
-            let State {
-                entries,
-                order,
-                bytes: charged,
-            } = &mut *state;
-            let key = order.pop_front_shared().expect("nonempty eviction order");
-            let entry = entries.remove(key.as_ref()).expect("ordered object");
-            *charged -= entry.bytes;
-            discarded.push(entry.object);
+        while state.entries.len() >= state.max_entries || state.bytes > state.max_bytes - bytes {
+            discarded.push(state.evict_oldest());
         }
         let key = shared_key.unwrap_or_else(|| Arc::new(key));
         state.order.push_back_if_absent_shared(Arc::clone(&key));
@@ -202,6 +387,91 @@ impl<T> ObjectCache<T> {
         drop(state);
         drop(discarded);
         Ok(old)
+    }
+
+    /// Changes both resident limits and evicts the oldest entries until they are met.
+    ///
+    /// Existing shared handles remain valid. Returns the number of entries evicted.
+    pub fn set_limits(&self, max_entries: NonZeroUsize, max_bytes: NonZeroUsize) -> usize {
+        let mut discarded: SmallVec<[Arc<T>; 4]> = SmallVec::new();
+        let mut state = self.state.write().expect("object cache poisoned");
+        state.set_limits(max_entries, max_bytes, &mut discarded);
+        drop(state);
+        discarded.len()
+    }
+
+    /// Adjusts the entry limit by one step based on available memory in bytes.
+    ///
+    /// The charged-byte limit is preserved. Returns the new entry limit if it changed.
+    pub fn adjust_for_free_memory(
+        &self,
+        free_bytes: usize,
+        policy: &ObjectCacheMemoryPolicy,
+    ) -> Option<NonZeroUsize> {
+        if policy.free_bytes.contains(&free_bytes) {
+            return None;
+        }
+        let mut discarded = SmallVec::new();
+        let mut state = self.state.write().expect("object cache poisoned");
+        let target = policy.target(free_bytes, state.max_entries)?;
+        let max_bytes = NonZeroUsize::new(state.max_bytes).expect("nonzero resident byte limit");
+        state.set_limits(target, max_bytes, &mut discarded);
+        drop(state);
+        Some(target)
+    }
+
+    /// Applies an RSS sample using average resident charge and the current byte budget.
+    /// Returns the new entry limit if it changed.
+    pub fn adjust_for_rss(
+        &self,
+        rss_bytes: usize,
+        policy: &ObjectCacheRssPolicy,
+    ) -> Option<NonZeroUsize> {
+        let mut discarded = SmallVec::new();
+        let mut state = self.state.write().expect("object cache poisoned");
+        let resident = ObjectCacheStats {
+            entries: state.entries.len(),
+            bytes: state.bytes,
+        };
+        let target = policy.target(rss_bytes, resident, state.max_entries, state.max_bytes, 1)?;
+        let bytes = NonZeroUsize::new(state.max_bytes).expect("nonzero resident byte limit");
+        state.set_limits(target, bytes, &mut discarded);
+        drop(state);
+        Some(target)
+    }
+
+    /// Samples available memory immediately and periodically while the worker lives.
+    ///
+    /// The sampler runs outside cache locks. Returning None skips that adjustment.
+    /// A dropped cache is detected on the next sample interval.
+    pub fn start_memory_worker(
+        self: &Arc<Self>,
+        policy: ObjectCacheMemoryPolicy,
+        interval: Duration,
+        sample: impl FnMut() -> Option<usize> + Send + 'static,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        ObjectCacheMemoryWorker::start(self, interval, sample, move |cache, bytes| {
+            cache.adjust_for_free_memory(bytes, &policy);
+        })
+    }
+
+    /// Samples process RSS immediately and periodically while the worker lives.
+    /// Returning None skips that adjustment. Sampling runs outside cache locks.
+    pub fn start_rss_worker(
+        self: &Arc<Self>,
+        policy: ObjectCacheRssPolicy,
+        interval: Duration,
+        sample: impl FnMut() -> Option<usize> + Send + 'static,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        ObjectCacheMemoryWorker::start(self, interval, sample, move |cache, bytes| {
+            cache.adjust_for_rss(bytes, &policy);
+        })
     }
 
     /// Removes an object and returns its handle if it was live.
@@ -318,6 +588,154 @@ impl<T> ShardedObjectCache<T> {
     /// Removes an object and returns its handle if it was live.
     pub fn remove(&self, key: &CacheKey) -> Option<Arc<T>> {
         self.shard(key).remove(key)
+    }
+
+    fn lock_shards(&self) -> Vec<RwLockWriteGuard<'_, State<T>>> {
+        self.shards
+            .iter()
+            .map(|shard| shard.0.state.write().expect("object cache poisoned"))
+            .collect()
+    }
+
+    /// Changes both total resident limits, divided across shards as in construction.
+    ///
+    /// Each shard evicts its oldest entries as needed. Existing handles remain valid.
+    /// Invalid limits leave all shards untouched. Returns the total evicted entries.
+    pub fn set_limits(
+        &self,
+        max_entries: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+    ) -> Result<usize, ObjectCacheError> {
+        let count = self.shards.len();
+        if count > max_entries.get() || count > max_bytes.get() {
+            return Err(ObjectCacheError::TooManyShards);
+        }
+        let mut discarded = SmallVec::new();
+        // Acquire in shard order and hold every guard until all new limits are installed.
+        let mut states = self.lock_shards();
+        for (index, state) in states.iter_mut().enumerate() {
+            state.set_limits(
+                shard_budget(max_entries, count, index),
+                shard_budget(max_bytes, count, index),
+                &mut discarded,
+            );
+        }
+        drop(states);
+        Ok(discarded.len())
+    }
+
+    /// Adjusts the total entry limit by one step based on available memory in bytes.
+    ///
+    /// Each shard keeps its charged-byte limit. The policy must allow at least
+    /// one entry per shard. Returns the new total entry limit if it changed.
+    pub fn adjust_for_free_memory(
+        &self,
+        free_bytes: usize,
+        policy: &ObjectCacheMemoryPolicy,
+    ) -> Result<Option<NonZeroUsize>, ObjectCacheError> {
+        let count = self.shards.len();
+        if policy.entries.start().get() < count {
+            return Err(ObjectCacheError::TooManyShards);
+        }
+        if policy.free_bytes.contains(&free_bytes) {
+            return Ok(None);
+        }
+        let mut discarded = SmallVec::new();
+        let mut states = self.lock_shards();
+        let current = states.iter().map(|state| state.max_entries).sum();
+        let Some(target) = policy.target(free_bytes, current) else {
+            return Ok(None);
+        };
+        for (index, state) in states.iter_mut().enumerate() {
+            let bytes = NonZeroUsize::new(state.max_bytes).expect("nonzero shard byte limit");
+            state.set_limits(shard_budget(target, count, index), bytes, &mut discarded);
+        }
+        drop(states);
+        Ok(Some(target))
+    }
+
+    /// Applies an RSS sample across shards, preserving their charged-byte budgets.
+    /// Returns the new total entry limit if it changed.
+    pub fn adjust_for_rss(
+        &self,
+        rss_bytes: usize,
+        policy: &ObjectCacheRssPolicy,
+    ) -> Result<Option<NonZeroUsize>, ObjectCacheError> {
+        let count = self.shards.len();
+        if policy.max_entries.get() < count {
+            return Err(ObjectCacheError::TooManyShards);
+        }
+        let mut discarded = SmallVec::new();
+        let mut states = self.lock_shards();
+        let mut resident = ObjectCacheStats {
+            entries: 0,
+            bytes: 0,
+        };
+        let mut current = 0;
+        let mut budget = 0;
+        for state in &states {
+            resident.entries += state.entries.len();
+            resident.bytes += state.bytes;
+            current += state.max_entries;
+            budget += state.max_bytes;
+        }
+        let Some(target) = policy.target(rss_bytes, resident, current, budget, count) else {
+            return Ok(None);
+        };
+        for (index, state) in states.iter_mut().enumerate() {
+            let bytes = NonZeroUsize::new(state.max_bytes).expect("nonzero shard byte limit");
+            state.set_limits(shard_budget(target, count, index), bytes, &mut discarded);
+        }
+        drop(states);
+        Ok(Some(target))
+    }
+
+    /// Samples available memory immediately and periodically while the worker lives.
+    ///
+    /// The sampler runs outside shard locks. Returning None skips that adjustment.
+    /// A dropped cache is detected on the next sample interval.
+    pub fn start_memory_worker(
+        self: &Arc<Self>,
+        policy: ObjectCacheMemoryPolicy,
+        interval: Duration,
+        sample: impl FnMut() -> Option<usize> + Send + 'static,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        if policy.entries.start().get() < self.shards.len() {
+            return Err(CacheError::InvalidConfig(
+                ObjectCacheError::TooManyShards.to_string(),
+            ));
+        }
+        ObjectCacheMemoryWorker::start(self, interval, sample, move |cache, bytes| {
+            cache
+                .adjust_for_free_memory(bytes, &policy)
+                .expect("validated shard entry floor");
+        })
+    }
+
+    /// Samples process RSS immediately and periodically while the worker lives.
+    /// Returning None skips that adjustment. Sampling runs outside cache locks.
+    pub fn start_rss_worker(
+        self: &Arc<Self>,
+        policy: ObjectCacheRssPolicy,
+        interval: Duration,
+        sample: impl FnMut() -> Option<usize> + Send + 'static,
+    ) -> Result<ObjectCacheMemoryWorker, CacheError>
+    where
+        T: Send + Sync + 'static,
+    {
+        if policy.max_entries.get() < self.shards.len() {
+            return Err(CacheError::InvalidConfig(
+                ObjectCacheError::TooManyShards.to_string(),
+            ));
+        }
+        ObjectCacheMemoryWorker::start(self, interval, sample, move |cache, bytes| {
+            cache
+                .adjust_for_rss(bytes, &policy)
+                .expect("validated RSS ceiling");
+        })
     }
 
     /// Sums the resident accounting of each shard, sampled independently.
@@ -442,6 +860,248 @@ mod tests {
             drop(read);
             assert_eq!(result.unwrap().as_deref(), Some(&3));
         });
+    }
+
+    #[test]
+    fn sharded_resize_applies_remainders_and_rejects_invalid_limits() {
+        let cache = ShardedObjectCache::new(nz(2), nz(6), nz(24)).unwrap();
+        let mut keys = [Vec::new(), Vec::new()];
+        for candidate in 0.. {
+            let key = key(&candidate.to_string());
+            let index = shard_index(&cache.hash, keys.len(), &key);
+            if keys[index].len() < 3 {
+                keys[index].push(key);
+            }
+            if keys.iter().all(|shard| shard.len() == 3) {
+                break;
+            }
+        }
+        for key in keys.iter().flatten() {
+            cache.insert(key.clone(), Arc::new(7), nz(4), None).unwrap();
+        }
+        let retained = cache.inspect(&keys[1][0]).unwrap();
+        assert_eq!(
+            cache.set_limits(nz(1), nz(24)),
+            Err(ObjectCacheError::TooManyShards)
+        );
+        assert_eq!(
+            cache.set_limits(nz(6), nz(1)),
+            Err(ObjectCacheError::TooManyShards)
+        );
+        assert_eq!(cache.stats().entries, 6);
+        assert_eq!(cache.set_limits(nz(3), nz(15)), Ok(3));
+        for shard in &keys {
+            assert!(cache.inspect(&shard[0]).is_none());
+            assert!(cache.inspect(&shard[2]).is_some());
+        }
+        assert!(cache.inspect(&keys[0][1]).is_some());
+        assert!(cache.inspect(&keys[1][1]).is_none());
+        assert_eq!(*retained, 7);
+        assert_eq!(cache.set_limits(nz(5), nz(21)), Ok(0));
+        for key in keys.iter().flatten() {
+            if cache.inspect(key).is_none() {
+                cache.insert(key.clone(), Arc::new(8), nz(4), None).unwrap();
+            }
+        }
+        assert_eq!(cache.stats().entries, 4);
+    }
+
+    #[test]
+    fn sharded_rss_worker_updates_all_shards_and_keeps_byte_limits() {
+        let cache = Arc::new(ShardedObjectCache::new(nz(2), nz(6), nz(61)).unwrap());
+        let mut counts = [0, 0];
+        for candidate in 0.. {
+            let key = key(&candidate.to_string());
+            let index = shard_index(&cache.hash, counts.len(), &key);
+            if counts[index] < 3 {
+                cache
+                    .insert(key, Arc::new(candidate), nz(10), None)
+                    .unwrap();
+                counts[index] += 1;
+            }
+            if counts == [3, 3] {
+                break;
+            }
+        }
+        let invalid = ObjectCacheRssPolicy::new(100..=200, nz(1), 0).unwrap();
+        assert!(matches!(
+            cache.start_rss_worker(invalid, Duration::from_millis(1), || Some(999)),
+            Err(CacheError::InvalidConfig(_))
+        ));
+        let policy = ObjectCacheRssPolicy::new(100..=200, nz(6), 0).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut calls = 0;
+        let worker = cache
+            .start_rss_worker(policy, Duration::from_millis(1), move || {
+                calls += 1;
+                send.send(calls).unwrap();
+                (calls == 1).then_some(999)
+            })
+            .unwrap();
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        drop(worker);
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 2,
+                bytes: 20
+            }
+        );
+        let states = cache.lock_shards();
+        assert_eq!((states[0].max_entries, states[0].max_bytes), (1, 31));
+        assert_eq!((states[1].max_entries, states[1].max_bytes), (1, 30));
+    }
+
+    #[test]
+    fn rss_policy_replays_cachelib_mixed_charge_warmup_and_growth() {
+        let cache = ObjectCache::new(nz(8), nz(80));
+        let policy = ObjectCacheRssPolicy::new(100..=200, nz(8), 25).unwrap();
+        for (n, charge) in [4, 4, 8, 8, 16, 16, 12, 12].into_iter().enumerate() {
+            cache
+                .insert(key(&n.to_string()), Arc::new(n), nz(charge), None)
+                .unwrap();
+            if n == 1 {
+                assert_eq!(cache.adjust_for_rss(999, &policy), None);
+            }
+        }
+        assert_eq!(cache.adjust_for_rss(200, &policy), None);
+        assert_eq!(cache.adjust_for_rss(999, &policy), Some(nz(2)));
+        assert_eq!(cache.adjust_for_rss(80, &policy), Some(nz(3)));
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 2,
+                bytes: 24
+            }
+        );
+    }
+
+    #[test]
+    fn rss_policy_uses_average_charge_and_preserves_a_budget_floor() {
+        let cache = ObjectCache::new(nz(8), nz(80));
+        let policy = ObjectCacheRssPolicy::new(100..=200, nz(8), 25).unwrap();
+        assert_eq!(cache.adjust_for_rss(999, &policy), None);
+        for n in 0..8 {
+            cache
+                .insert(key(&n.to_string()), Arc::new(n), nz(10), None)
+                .unwrap();
+        }
+        assert_eq!(cache.adjust_for_rss(200, &policy), None);
+        assert_eq!(cache.adjust_for_rss(999, &policy), Some(nz(2)));
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.adjust_for_rss(80, &policy), Some(nz(4)));
+        assert_eq!(cache.adjust_for_rss(80, &policy), None);
+        assert_eq!(*cache.inspect(&key("7")).unwrap(), 7);
+    }
+
+    #[test]
+    fn memory_worker_applies_samples_and_stops_on_drop() {
+        let cache = Arc::new(ObjectCache::new(nz(3), nz(24)));
+        for name in ["a", "b", "c"] {
+            cache
+                .insert(key(name), Arc::new(name), nz(8), None)
+                .unwrap();
+        }
+        let policy = ObjectCacheMemoryPolicy::new(100..=200, nz(1)..=nz(3), nz(2), nz(1)).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut calls = 0;
+        let worker = cache
+            .start_memory_worker(policy, Duration::from_millis(1), move || {
+                calls += 1;
+                send.send(calls).unwrap();
+                (calls == 1).then_some(99)
+            })
+            .unwrap();
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        drop(worker);
+        while receive.try_recv().is_ok() {}
+        assert_eq!(
+            receive.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(*cache.inspect(&key("c")).unwrap(), "c");
+    }
+
+    #[test]
+    fn sharded_memory_policy_bounds_and_distributes_entry_adjustments() {
+        let cache = ShardedObjectCache::<u8>::new(nz(2), nz(6), nz(15)).unwrap();
+        let policy = ObjectCacheMemoryPolicy::new(100..=200, nz(3)..=nz(6), nz(4), nz(2)).unwrap();
+        let invalid = ObjectCacheMemoryPolicy::new(100..=200, nz(1)..=nz(6), nz(4), nz(2)).unwrap();
+        assert_eq!(
+            cache.adjust_for_free_memory(50, &invalid),
+            Err(ObjectCacheError::TooManyShards)
+        );
+        assert_eq!(cache.adjust_for_free_memory(100, &policy), Ok(None));
+        assert_eq!(cache.adjust_for_free_memory(200, &policy), Ok(None));
+        assert_eq!(cache.adjust_for_free_memory(99, &policy), Ok(Some(nz(3))));
+        {
+            let states = cache.lock_shards();
+            assert_eq!((states[0].max_entries, states[0].max_bytes), (2, 8));
+            assert_eq!((states[1].max_entries, states[1].max_bytes), (1, 7));
+        }
+        assert_eq!(cache.adjust_for_free_memory(99, &policy), Ok(None));
+        assert_eq!(cache.adjust_for_free_memory(201, &policy), Ok(Some(nz(5))));
+        assert_eq!(cache.adjust_for_free_memory(201, &policy), Ok(Some(nz(6))));
+        assert_eq!(cache.adjust_for_free_memory(201, &policy), Ok(None));
+    }
+
+    #[test]
+    fn free_memory_policy_uses_stable_boundaries_and_preserves_byte_limit() {
+        let cache = ObjectCache::new(nz(4), nz(32));
+        let policy = ObjectCacheMemoryPolicy::new(100..=200, nz(2)..=nz(4), nz(3), nz(1)).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            cache
+                .insert(key(name), Arc::new(name), nz(8), None)
+                .unwrap();
+        }
+        assert_eq!(cache.adjust_for_free_memory(100, &policy), None);
+        assert_eq!(cache.adjust_for_free_memory(200, &policy), None);
+        assert_eq!(cache.adjust_for_free_memory(99, &policy), Some(nz(2)));
+        assert_eq!(cache.stats().entries, 2);
+        assert!(cache.inspect(&key("b")).is_none());
+        assert_eq!(cache.adjust_for_free_memory(99, &policy), None);
+        assert_eq!(cache.adjust_for_free_memory(201, &policy), Some(nz(3)));
+        assert_eq!(cache.adjust_for_free_memory(201, &policy), Some(nz(4)));
+        assert_eq!(cache.adjust_for_free_memory(201, &policy), None);
+        assert!(matches!(
+            cache.insert(key("large"), Arc::new("large"), nz(33), None),
+            Err((ObjectCacheError::TooLarge, _))
+        ));
+    }
+
+    #[test]
+    fn changing_limits_evicts_in_order_and_preserves_retained_handles() {
+        let cache = ObjectCache::new(nz(4), nz(20));
+        for name in ["a", "b", "c"] {
+            cache
+                .insert(key(name), Arc::new(name), nz(4), None)
+                .unwrap();
+        }
+        let retained = cache.inspect(&key("b")).unwrap();
+        assert_eq!(*cache.get(&key("a")).unwrap(), "a");
+
+        assert_eq!(cache.set_limits(nz(2), nz(9)), 1);
+        assert_eq!(
+            cache.stats(),
+            ObjectCacheStats {
+                entries: 2,
+                bytes: 8
+            }
+        );
+        assert!(cache.inspect(&key("b")).is_none());
+        assert_eq!(*retained, "b");
+        assert_eq!(cache.set_limits(nz(2), nz(4)), 1);
+        assert!(cache.inspect(&key("c")).is_none());
+        assert!(matches!(
+            cache.insert(key("d"), Arc::new("d"), nz(5), None),
+            Err((ObjectCacheError::TooLarge, _))
+        ));
+        assert_eq!(cache.set_limits(nz(4), nz(20)), 0);
+        cache.insert(key("d"), Arc::new("d"), nz(5), None).unwrap();
+        assert_eq!(*cache.inspect(&key("a")).unwrap(), "a");
     }
 
     fn key(value: &str) -> CacheKey {
