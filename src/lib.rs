@@ -59,6 +59,17 @@ pub use object_cache::{
     ObjectCache, ObjectCacheError, ObjectCacheMemoryPolicy, ObjectCacheMemoryWorker,
     ObjectCacheRssPolicy, ObjectCacheStats, ShardedObjectCache,
 };
+#[path = "runtime/compact_cache.rs"]
+mod compact_cache;
+pub use compact_cache::{
+    CompactLockTimeout, CompactPurge, CompactResize, FixedCompactCache, FixedCompactSet,
+};
+#[path = "runtime/variable_compact_cache.rs"]
+mod variable_compact_cache;
+pub use variable_compact_cache::{VariableCompactCache, VariableCompactError, VariableCompactSet};
+#[path = "runtime/online_compact_cache.rs"]
+mod online_compact_cache;
+pub use online_compact_cache::{OnlineCompactCache, OnlineFixedCompactCache, OnlineVariableCompactCache};
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
