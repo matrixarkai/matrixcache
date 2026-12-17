@@ -36,6 +36,18 @@ pub(super) fn write_bucket<T>(
     }
 }
 
+pub(super) fn promotion_bucket<T>(
+    lock: &RwLock<T>,
+    read_timeout: Duration,
+    promotion_timeout: Option<Duration>,
+) -> Option<RwLockWriteGuard<'_, T>> {
+    match promotion_timeout {
+        Some(wait) if wait.is_zero() => lock.try_write(),
+        Some(wait) => lock.try_write_for(wait),
+        None => write_bucket(lock, read_timeout).ok(),
+    }
+}
+
 /// Decision made for each entry during a compact-cache purge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactPurge {
@@ -197,7 +209,7 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
         key: &K,
         timeout: Duration,
     ) -> Result<Option<V>, CompactLockTimeout> {
-        self.read_with_promotion(key, timeout, false)
+        self.read_with_promotion(key, timeout, None)
     }
 
     /// Reads a key and promotes it only if the promotion lock is immediately available.
@@ -205,7 +217,14 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
     /// The initial read waits for its lock. An older hit remains in its current
     /// position if another reader or writer prevents promotion.
     pub fn get_with_opportunistic_promotion(&self, key: &K) -> Option<V> {
-        self.read_with_promotion(key, Duration::ZERO, true)
+        self.get_with_promotion_timeout(key, Duration::ZERO)
+    }
+
+    /// Waits for the read lock, then bounds the separate wait for promotion.
+    /// A zero promotion wait tries the write lock once. A read still succeeds
+    /// if that lock is unavailable.
+    pub fn get_with_promotion_timeout(&self, key: &K, promotion_timeout: Duration) -> Option<V> {
+        self.read_with_promotion(key, Duration::ZERO, Some(promotion_timeout))
             .expect("blocking bucket read")
     }
 
@@ -213,7 +232,7 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
         &self,
         key: &K,
         timeout: Duration,
-        opportunistic: bool,
+        promotion_timeout: Option<Duration>,
     ) -> Result<Option<V>, CompactLockTimeout> {
         let lock = self.bucket(key);
         let bucket = read_bucket(lock, timeout)?;
@@ -223,12 +242,7 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
         let (_, value) = bucket.slots[index].expect("occupied slot");
         if index > ENTRIES / 4 {
             drop(bucket);
-            let writer = if opportunistic {
-                lock.try_write()
-            } else {
-                write_bucket(lock, timeout).ok()
-            };
-            let Some(mut bucket) = writer else {
+            let Some(mut bucket) = promotion_bucket(lock, timeout, promotion_timeout) else {
                 return Ok(Some(value));
             };
             if let Some(current) = bucket
@@ -318,6 +332,26 @@ mod tests {
                 FixedCompactSet::Evicted(victim, victim * 10)
             );
         }
+    }
+
+    #[test]
+    fn bounded_promotion_returns_value_when_its_wait_expires() {
+        let cache = FixedCompactCache::new(NonZeroUsize::MIN);
+        for key in 1..=8 {
+            cache.set(key, key * 10);
+        }
+        let reader = cache.bucket(&1).read();
+        assert_eq!(
+            cache.get_with_promotion_timeout(&1, Duration::from_millis(2)),
+            Some(10)
+        );
+        drop(reader);
+        assert_eq!(cache.set(9, 90), FixedCompactSet::Evicted(1, 10));
+        assert_eq!(
+            cache.get_with_promotion_timeout(&2, Duration::from_millis(2)),
+            Some(20)
+        );
+        assert_eq!(cache.set(10, 100), FixedCompactSet::Evicted(3, 30));
     }
 
     #[test]
