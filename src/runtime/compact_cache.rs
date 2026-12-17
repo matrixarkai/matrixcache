@@ -47,6 +47,13 @@ pub enum CompactPurge {
     Abort,
 }
 
+/// Number of entries retained and evicted when rehashing a compact cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactResize {
+    pub retained: usize,
+    pub evicted: usize,
+}
+
 /// Outcome of writing a key into a fixed compact cache.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FixedCompactSet<K, V> {
@@ -104,6 +111,40 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
     /// Returns the number of slots across all buckets.
     pub fn capacity(&self) -> usize {
         self.buckets.len() * ENTRIES
+    }
+
+    /// Rehashes into a new number of buckets, with exclusive access to the cache.
+    ///
+    /// Each old bucket is replayed oldest first. A destination bucket can evict
+    /// its tail if entries collide. Recency is tracked within buckets.
+    pub fn resize(&mut self, bucket_count: NonZeroUsize) -> CompactResize {
+        if bucket_count.get() == self.buckets.len() {
+            return CompactResize {
+                retained: self
+                    .buckets
+                    .iter_mut()
+                    .map(|bucket| bucket.get_mut().slots.iter().flatten().count())
+                    .sum(),
+                evicted: 0,
+            };
+        }
+        let mut replacement = Self::new(bucket_count);
+        replacement.hash = self.hash.clone();
+        let old = std::mem::replace(self, replacement);
+        let mut outcome = CompactResize {
+            retained: 0,
+            evicted: 0,
+        };
+        for bucket in old.buckets {
+            for (key, value) in bucket.into_inner().slots.into_iter().rev().flatten() {
+                if matches!(self.set(key, value), FixedCompactSet::Evicted(_, _)) {
+                    outcome.evicted += 1;
+                } else {
+                    outcome.retained += 1;
+                }
+            }
+        }
+        outcome
     }
 
     fn bucket(&self, key: &K) -> &RwLock<Bucket<K, V>> {
@@ -237,6 +278,52 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_round_trip_preserves_values_and_reports_shrink_eviction() {
+        let mut cache = FixedCompactCache::new(NonZeroUsize::MIN);
+        for key in 1..=8 {
+            cache.set(key, key * 10);
+        }
+        let expanded = NonZeroUsize::new(3).unwrap();
+        assert_eq!(
+            cache.resize(expanded),
+            CompactResize {
+                retained: 8,
+                evicted: 0
+            }
+        );
+        for key in 1..=8 {
+            assert_eq!(cache.peek(&key), Some(key * 10));
+        }
+        let mut inserted = 8;
+        for key in 9..100 {
+            if matches!(cache.set(key, key * 10), FixedCompactSet::Inserted) {
+                inserted += 1;
+            }
+        }
+        assert!(inserted > 8);
+        let result = cache.resize(NonZeroUsize::MIN);
+        assert_eq!(
+            result,
+            CompactResize {
+                retained: 8,
+                evicted: inserted - 8
+            }
+        );
+        assert_eq!(
+            cache.resize(NonZeroUsize::MIN),
+            CompactResize {
+                retained: 8,
+                evicted: 0
+            }
+        );
+        for key in 1..100 {
+            if let Some(value) = cache.peek(&key) {
+                assert_eq!(value, key * 10);
+            }
+        }
+    }
 
     #[test]
     fn timed_lock_failure_leaves_fixed_values_and_recency_intact() {
