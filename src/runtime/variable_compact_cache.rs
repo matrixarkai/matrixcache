@@ -125,30 +125,43 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
     /// Each old bucket is replayed oldest first. A destination bucket can evict
     /// its tail until a migrated value fits. The maximum value size is preserved.
     pub fn resize(&mut self, bucket_count: NonZeroUsize) -> CompactResize {
+        let (replacement, outcome) = self.build_resized(bucket_count);
+        if let Some(replacement) = replacement {
+            *self = replacement;
+        }
+        outcome
+    }
+
+    pub(super) fn build_resized(
+        &self,
+        bucket_count: NonZeroUsize,
+    ) -> (Option<Self>, CompactResize) {
         if bucket_count.get() == self.buckets.len() {
-            return CompactResize {
-                retained: self
-                    .buckets
-                    .iter_mut()
-                    .map(|bucket| bucket.get_mut().entries.len())
-                    .sum(),
-                evicted: 0,
-            };
+            return (
+                None,
+                CompactResize {
+                    retained: self
+                        .buckets
+                        .iter()
+                        .map(|bucket| bucket.read().entries.len())
+                        .sum(),
+                    evicted: 0,
+                },
+            );
         }
         let mut replacement = Self::new(
             bucket_count,
             NonZeroU8::new(self.max_value_size).expect("nonzero maximum value size"),
         );
         replacement.hash = self.hash.clone();
-        let old = std::mem::replace(self, replacement);
         let mut outcome = CompactResize {
             retained: 0,
             evicted: 0,
         };
-        for lock in old.buckets {
-            let bucket = lock.into_inner();
+        for lock in &self.buckets {
+            let bucket = lock.read();
             for entry in bucket.entries.iter().rev() {
-                let result = self
+                let result = replacement
                     .set(entry.key, bucket.payload(entry))
                     .expect("unchanged value size limit");
                 outcome.retained += 1;
@@ -156,7 +169,7 @@ impl<K: Copy + Eq + Hash> VariableCompactCache<K> {
             }
         }
         outcome.retained -= outcome.evicted;
-        outcome
+        (Some(replacement), outcome)
     }
 
     fn bucket(&self, key: &K) -> &RwLock<Bucket<K>> {

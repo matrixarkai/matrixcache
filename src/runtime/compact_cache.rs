@@ -130,33 +130,46 @@ impl<K: Copy + Eq + Hash, V: Copy> FixedCompactCache<K, V> {
     /// Each old bucket is replayed oldest first. A destination bucket can evict
     /// its tail if entries collide. Recency is tracked within buckets.
     pub fn resize(&mut self, bucket_count: NonZeroUsize) -> CompactResize {
+        let (replacement, outcome) = self.build_resized(bucket_count);
+        if let Some(replacement) = replacement {
+            *self = replacement;
+        }
+        outcome
+    }
+
+    pub(super) fn build_resized(
+        &self,
+        bucket_count: NonZeroUsize,
+    ) -> (Option<Self>, CompactResize) {
         if bucket_count.get() == self.buckets.len() {
-            return CompactResize {
-                retained: self
-                    .buckets
-                    .iter_mut()
-                    .map(|bucket| bucket.get_mut().slots.iter().flatten().count())
-                    .sum(),
-                evicted: 0,
-            };
+            return (
+                None,
+                CompactResize {
+                    retained: self
+                        .buckets
+                        .iter()
+                        .map(|bucket| bucket.read().slots.iter().flatten().count())
+                        .sum(),
+                    evicted: 0,
+                },
+            );
         }
         let mut replacement = Self::new(bucket_count);
         replacement.hash = self.hash.clone();
-        let old = std::mem::replace(self, replacement);
         let mut outcome = CompactResize {
             retained: 0,
             evicted: 0,
         };
-        for bucket in old.buckets {
-            for (key, value) in bucket.into_inner().slots.into_iter().rev().flatten() {
-                if matches!(self.set(key, value), FixedCompactSet::Evicted(_, _)) {
+        for bucket in &self.buckets {
+            for &(key, value) in bucket.read().slots.iter().rev().flatten() {
+                if matches!(replacement.set(key, value), FixedCompactSet::Evicted(_, _)) {
                     outcome.evicted += 1;
                 } else {
                     outcome.retained += 1;
                 }
             }
         }
-        outcome
+        (Some(replacement), outcome)
     }
 
     fn bucket(&self, key: &K) -> &RwLock<Bucket<K, V>> {
