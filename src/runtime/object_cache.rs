@@ -4,7 +4,7 @@
 use crate::{CacheError, CacheKey, CacheKeyOrder};
 use ahash::{AHashMap, RandomState};
 use smallvec::SmallVec;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
@@ -205,6 +205,8 @@ struct Entry<T> {
     object: Arc<T>,
     bytes: usize,
     expires: Option<Instant>,
+    order_slot: u32,
+    refresh_tick: u32,
 }
 
 impl<T> Entry<T> {
@@ -260,6 +262,24 @@ impl<T> State<T> {
 /// remains valid after removal, replacement, expiration, or eviction.
 pub struct ObjectCache<T> {
     state: RwLock<State<T>>,
+    refresh: Option<RecencyRefresh>,
+}
+
+#[derive(Clone, Copy)]
+struct RecencyRefresh {
+    epoch: Instant,
+    seconds: NonZeroU32,
+}
+
+impl RecencyRefresh {
+    fn tick(self) -> u32 {
+        // Zero represents an entry that has never been refreshed.
+        self.epoch.elapsed().as_secs().min(u64::from(u32::MAX - 1)) as u32 + 1
+    }
+
+    fn due(self, last: u32, tick: u32) -> bool {
+        last == 0 || tick.saturating_sub(last) >= self.seconds.get()
+    }
 }
 
 impl<T> ObjectCache<T> {
@@ -273,13 +293,51 @@ impl<T> ObjectCache<T> {
                 max_entries: max_entries.get(),
                 max_bytes: max_bytes.get(),
             }),
+            refresh: None,
         }
     }
 
-    /// Looks up a live object and refreshes its position in the eviction order.
+    /// Configures per-entry recency refresh in whole-second ticks.
+    ///
+    /// The first live read refreshes a new entry. Reads still enforce expiry.
+    /// By default every live read refreshes recency.
+    pub fn with_refresh_interval(mut self, seconds: NonZeroU32) -> Self {
+        self.configure_refresh(seconds);
+        self
+    }
+
+    fn configure_refresh(&mut self, seconds: NonZeroU32) {
+        self.refresh = Some(RecencyRefresh {
+            epoch: Instant::now(),
+            seconds,
+        });
+        for entry in self
+            .state
+            .get_mut()
+            .expect("object cache poisoned")
+            .entries
+            .values_mut()
+        {
+            entry.refresh_tick = 0;
+        }
+    }
+
+    /// Looks up a live object and refreshes its position when due.
     pub fn get(&self, key: &CacheKey) -> Option<Arc<T>> {
+        if let Some(refresh) = self.refresh {
+            let state = self.state.read().expect("object cache poisoned");
+            let entry = state.entries.get(key)?;
+            if !refresh.due(entry.refresh_tick, refresh.tick())
+                && !entry
+                    .expires
+                    .is_some_and(|expires| expires <= Instant::now())
+            {
+                return Some(Arc::clone(&entry.object));
+            }
+        }
+
         let mut state = self.state.write().expect("object cache poisoned");
-        let entry = state.entries.get(key)?;
+        let entry = state.entries.get_mut(key)?;
         if entry
             .expires
             .is_some_and(|expires| expires <= Instant::now())
@@ -290,7 +348,15 @@ impl<T> ObjectCache<T> {
             return None;
         }
         let object = Arc::clone(&entry.object);
-        state.order.move_to_back(key);
+        let order_slot = entry.order_slot;
+        if let Some(refresh) = self.refresh {
+            let tick = refresh.tick();
+            if !refresh.due(entry.refresh_tick, tick) {
+                return Some(object);
+            }
+            entry.refresh_tick = tick;
+        }
+        state.order.move_known_to_back(order_slot);
         Some(object)
     }
 
@@ -374,13 +440,15 @@ impl<T> ObjectCache<T> {
             discarded.push(state.evict_oldest());
         }
         let key = shared_key.unwrap_or_else(|| Arc::new(key));
-        state.order.push_back_if_absent_shared(Arc::clone(&key));
+        let order_slot = state.order.track_shared(Arc::clone(&key));
         state.entries.insert(
             key,
             Entry {
                 object,
                 bytes,
                 expires,
+                order_slot,
+                refresh_tick: 0,
             },
         );
         state.bytes += bytes;
@@ -547,6 +615,14 @@ impl<T> ShardedObjectCache<T> {
             hash: object_shard_hash(seeds),
             seeds,
         })
+    }
+
+    /// Configures the same recency refresh interval independently on each shard.
+    pub fn with_refresh_interval(mut self, seconds: NonZeroU32) -> Self {
+        for shard in &mut self.shards {
+            shard.0.configure_refresh(seconds);
+        }
+        self
     }
 
     fn shard(&self, key: &CacheKey) -> &ObjectCache<T> {
@@ -1070,6 +1146,92 @@ mod tests {
             cache.insert(key("large"), Arc::new("large"), nz(33), None),
             Err((ObjectCacheError::TooLarge, _))
         ));
+    }
+
+    #[test]
+    fn refresh_interval_keeps_first_read_recency_and_checks_expiry() {
+        let interval = NonZeroU32::new(60).unwrap();
+        let cache = ObjectCache::new(nz(2), nz(2)).with_refresh_interval(interval);
+        let refresh = cache.refresh.unwrap();
+        assert!(refresh.due(0, 1));
+        assert!(!refresh.due(1, 60));
+        assert!(refresh.due(1, 61));
+        for name in ["a", "b"] {
+            cache
+                .insert(key(name), Arc::new(name), nz(1), None)
+                .unwrap();
+        }
+        assert_eq!(*cache.get(&key("a")).unwrap(), "a");
+        assert_eq!(*cache.get(&key("b")).unwrap(), "b");
+        assert_eq!(*cache.get(&key("a")).unwrap(), "a");
+        cache.insert(key("c"), Arc::new("c"), nz(1), None).unwrap();
+        assert!(cache.inspect(&key("a")).is_none());
+        cache
+            .insert_or_replace(key("b"), Arc::new("new-b"), nz(1), Some(Duration::ZERO))
+            .unwrap();
+        assert!(cache.get(&key("b")).is_none());
+        assert!(cache.inspect(&key("b")).is_none());
+    }
+
+    #[test]
+    fn sharded_refresh_resumes_after_interval_and_resets_on_replacement() {
+        let seconds = NonZeroU32::new(60).unwrap();
+        let mut cache = ShardedObjectCache::new(nz(2), nz(4), nz(4))
+            .unwrap()
+            .with_refresh_interval(seconds);
+        let keys: Vec<_> = (0..)
+            .map(|n| key(&n.to_string()))
+            .filter(|key| shard_index(&cache.hash, 2, key) == 0)
+            .take(4)
+            .collect();
+        let [a, b, c, d] = keys.as_slice() else {
+            unreachable!("four fixture keys")
+        };
+        cache.insert(a.clone(), Arc::new(1), nz(1), None).unwrap();
+        cache.insert(b.clone(), Arc::new(2), nz(1), None).unwrap();
+        assert_eq!(*cache.get(a).unwrap(), 1);
+        assert_eq!(*cache.get(b).unwrap(), 2);
+        assert_eq!(*cache.get(a).unwrap(), 1);
+        assert_eq!(cache.shard(a).state.read().unwrap().order.back(), Some(b));
+
+        let refresh = cache.shards[0].0.refresh.as_mut().unwrap();
+        refresh.epoch -= Duration::from_secs(u64::from(seconds.get()));
+        assert_eq!(*cache.get(a).unwrap(), 1);
+        cache.insert(c.clone(), Arc::new(3), nz(1), None).unwrap();
+        assert!(cache.inspect(b).is_none());
+
+        let replaced = cache
+            .insert_or_replace(a.clone(), Arc::new(4), nz(1), None)
+            .unwrap();
+        assert_eq!(*replaced.unwrap(), 1);
+        assert_eq!(*cache.get(c).unwrap(), 3);
+        assert_eq!(*cache.get(a).unwrap(), 4);
+        cache.insert(d.clone(), Arc::new(5), nz(1), None).unwrap();
+        assert!(cache.inspect(c).is_none());
+        assert_eq!(*cache.inspect(a).unwrap(), 4);
+    }
+
+    #[test]
+    fn recency_follows_slots_reused_after_replacement_and_removal() {
+        let cache = ObjectCache::new(nz(2), nz(2));
+        for name in ["a", "b"] {
+            cache
+                .insert(key(name), Arc::new(name), nz(1), None)
+                .unwrap();
+        }
+        let old = cache
+            .insert_or_replace(key("a"), Arc::new("new-a"), nz(1), None)
+            .unwrap();
+        assert_eq!(*old.unwrap(), "a");
+        assert_eq!(*cache.get(&key("b")).unwrap(), "b");
+        cache.insert(key("c"), Arc::new("c"), nz(1), None).unwrap();
+        assert!(cache.inspect(&key("a")).is_none());
+        assert_eq!(*cache.remove(&key("b")).unwrap(), "b");
+        cache.insert(key("d"), Arc::new("d"), nz(1), None).unwrap();
+        assert_eq!(*cache.get(&key("c")).unwrap(), "c");
+        cache.insert(key("e"), Arc::new("e"), nz(1), None).unwrap();
+        assert!(cache.inspect(&key("d")).is_none());
+        assert_eq!(*cache.inspect(&key("c")).unwrap(), "c");
     }
 
     #[test]
