@@ -3042,7 +3042,7 @@ impl CacheInner {
         self.put_memory_value(key, &mut IncomingCacheValue::Shared(value))
     }
 
-    fn put_memory_value(&mut self, key: &CacheKey, value: &mut IncomingCacheValue) -> bool {
+    fn put_memory_value(&mut self, key: &CacheKey, value: &mut IncomingCacheValue<'_>) -> bool {
         if !self.retained_payload_admissible(key, value.len(), value.existing_shared()) {
             self.stats.memory_admission_rejected = self.stats.memory_admission_rejected.saturating_add(1);
             return false;
@@ -3542,7 +3542,7 @@ impl CacheInner {
     fn refill_ssd_probe_value(
         &mut self,
         key: &CacheKey,
-        value: IncomingCacheValue,
+        value: IncomingCacheValue<'_>,
         current: bool,
     ) -> bool {
         if !self.ssd_refill_eligible(key)
@@ -3585,7 +3585,7 @@ impl CacheInner {
         }
     }
 
-    fn refill_from_ssd_value(&mut self, key: &CacheKey, mut value: IncomingCacheValue) -> bool {
+    fn refill_from_ssd_value(&mut self, key: &CacheKey, mut value: IncomingCacheValue<'_>) -> bool {
         if self.ssd_refill_targets_pmem(value.len()) {
             return self.put_pmem_shared(key, value.share());
         }
