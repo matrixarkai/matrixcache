@@ -1348,6 +1348,7 @@ impl CacheInner {
         self.memory.values().flat_map(|resident| {
             let compatibility_copy = match &resident.value {
                 MemoryPayload::Heap(_) => None,
+                MemoryPayload::Retained(value) => value.shared.get().map(AsRef::as_ref),
                 MemoryPayload::Slab(value) => value.shared.get().map(AsRef::as_ref),
             };
             let children = resident.value.chain().into_iter()
@@ -2037,6 +2038,7 @@ enum IncomingCacheValue<'a> {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
     View(bytes::Bytes),
+    Retained(bytes::Bytes),
     Borrowed(&'a [u8]),
 }
 
@@ -2045,7 +2047,7 @@ impl AsRef<[u8]> for IncomingCacheValue<'_> {
         match self {
             Self::Owned(value) => value,
             Self::Shared(value) => value,
-            Self::View(value) => value,
+            Self::View(value) | Self::Retained(value) => value,
             Self::Borrowed(value) => value,
         }
     }
@@ -2058,7 +2060,7 @@ impl IncomingCacheValue<'_> {
 
     fn existing_shared(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Self::Owned(_) | Self::View(_) | Self::Borrowed(_) => None,
+            Self::Owned(_) | Self::View(_) | Self::Retained(_) | Self::Borrowed(_) => None,
             Self::Shared(value) => Some(value),
         }
     }
@@ -2067,7 +2069,7 @@ impl IncomingCacheValue<'_> {
         match self {
             Self::Owned(value) => value,
             Self::Shared(value) => value.as_ref().to_vec(),
-            Self::View(value) => value.to_vec(),
+            Self::View(value) | Self::Retained(value) => value.to_vec(),
             Self::Borrowed(value) => value.to_vec(),
         }
     }
@@ -2075,7 +2077,7 @@ impl IncomingCacheValue<'_> {
     fn share(&mut self) -> Arc<[u8]> {
         match self {
             Self::Shared(value) => Arc::clone(value),
-            Self::View(value) => {
+            Self::View(value) | Self::Retained(value) => {
                 let shared = Arc::from(value.as_ref());
                 *self = Self::Shared(Arc::clone(&shared));
                 shared
@@ -2096,7 +2098,13 @@ impl IncomingCacheValue<'_> {
 
 enum MemoryPayload {
     Heap(Arc<[u8]>),
+    Retained(Box<RetainedMemoryPayload>),
     Slab(Box<SlabMemoryPayload>),
+}
+
+struct RetainedMemoryPayload {
+    bytes: bytes::Bytes,
+    shared: std::sync::OnceLock<Arc<[u8]>>,
 }
 
 enum SlabMemoryOwnership {
@@ -2142,6 +2150,7 @@ impl AsRef<[u8]> for MemoryPayload {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Heap(value) => value,
+            Self::Retained(value) => &value.bytes,
             Self::Slab(value) => &value.bytes,
         }
     }
@@ -2162,7 +2171,7 @@ impl MemoryPayload {
 
     fn allocations(&self) -> impl Iterator<Item = &SlabAllocation> {
         let parent = match self {
-            Self::Heap(_) => None,
+            Self::Heap(_) | Self::Retained(_) => None,
             Self::Slab(value) => Some(match &value.ownership {
                 SlabMemoryOwnership::Slot(allocation) => allocation,
                 SlabMemoryOwnership::Chain { chain, .. } => chain.parent(),
@@ -2177,7 +2186,7 @@ impl MemoryPayload {
 
     fn slot_padding_bytes(&self) -> usize {
         match self {
-            Self::Heap(_) => 0,
+            Self::Heap(_) | Self::Retained(_) => 0,
             Self::Slab(value) => value.slot_bytes - value.bytes.len(),
         }
     }
@@ -2185,6 +2194,7 @@ impl MemoryPayload {
     fn shared(&self) -> &Arc<[u8]> {
         match self {
             Self::Heap(value) => value,
+            Self::Retained(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
             Self::Slab(value) => value.shared.get_or_init(|| Arc::from(value.bytes.as_ref())),
         }
     }
@@ -2192,6 +2202,7 @@ impl MemoryPayload {
     fn holds_shared(&self, candidate: &Arc<[u8]>) -> bool {
         match self {
             Self::Heap(value) => Arc::ptr_eq(value, candidate),
+            Self::Retained(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
             Self::Slab(value) => value.shared.get().is_some_and(|value| Arc::ptr_eq(value, candidate)),
         }
     }
@@ -2199,6 +2210,7 @@ impl MemoryPayload {
     fn bytes(&self) -> bytes::Bytes {
         match self {
             Self::Heap(value) => bytes::Bytes::from_owner(Arc::clone(value)),
+            Self::Retained(value) => value.bytes.clone(),
             Self::Slab(value) => value.bytes.clone(),
         }
     }
@@ -6837,6 +6849,11 @@ impl MultiLayerCache {
     }
 
     pub fn get_with_tier(&self, key: &CacheKey) -> Result<Option<CacheReadResult>, CacheError> {
+        enum ResidentRead {
+            Shared(Arc<[u8]>),
+            Retained(bytes::Bytes),
+        }
+
         self.emit_access_record(CacheAccessRecordKind::Get, key);
         let started = Instant::now();
         // Look first under a shared lock. Values are stored as `Arc<[u8]>`, so
@@ -6866,16 +6883,16 @@ impl MultiLayerCache {
                     1,
                     epoch,
                 );
-                Some((
-                    Arc::clone(resident.value.shared()),
-                    CacheReadTier::Memory,
-                    Some(outcome),
-                ))
+                let value = match &resident.value {
+                    MemoryPayload::Retained(value) => ResidentRead::Retained(value.bytes.clone()),
+                    payload => ResidentRead::Shared(Arc::clone(payload.shared())),
+                };
+                Some((value, CacheReadTier::Memory, Some(outcome)))
             } else {
                 inner
                     .pmem_value(key)
                     .cloned()
-                    .map(|value| (value, CacheReadTier::Pmem, None))
+                    .map(|value| (ResidentRead::Shared(value), CacheReadTier::Pmem, None))
             }
         };
 
@@ -6902,7 +6919,10 @@ impl MultiLayerCache {
             // the expensive part of a hit, and it is done here with no lock
             // held at all. It used to run inside the exclusive section, so
             // concurrent readers copied one at a time.
-            let decoded = value.to_vec();
+            let decoded = match &value {
+                ResidentRead::Shared(value) => value.to_vec(),
+                ResidentRead::Retained(value) => value.to_vec(),
+            };
 
             // An entry can be evicted between the probe and the lock taken
             // here. What was read above was resident when it was read, so it
@@ -6943,6 +6963,9 @@ impl MultiLayerCache {
                 }));
             }
 
+            let ResidentRead::Shared(value) = value else {
+                unreachable!("PMEM owns shared resident buffers");
+            };
             let mut inner = self.inner.write().expect("cache lock poisoned");
             inner.read_counters.pmem_hits.add(1);
             self.promote_pmem_probe_or_defer(&mut inner, key, &value, None);
@@ -9399,6 +9422,12 @@ impl MultiLayerCache {
     /// Copy a borrowed value directly into the memory tier if it is admitted.
     pub fn put_memory_only_slice(&self, key: CacheKey, value: &[u8]) {
         self.put_memory_only_value(key, IncomingCacheValue::Borrowed(value));
+    }
+
+    /// Retain a byte buffer in the memory tier without copying it into a heap allocation.
+    /// Use a buffer whose allocation is dedicated to this value.
+    pub fn put_memory_only_bytes(&self, key: CacheKey, value: bytes::Bytes) {
+        self.put_memory_only_value(key, IncomingCacheValue::Retained(value));
     }
 
     fn put_memory_only_value(&self, key: CacheKey, mut value: IncomingCacheValue<'_>) {

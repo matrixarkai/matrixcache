@@ -38,6 +38,27 @@ fn borrowed_memory_writes_skip_staging_allocations_and_preserve_admission() {
         "2 MiB memory-only write allocated {legacy_bytes} bytes before and {borrowed_bytes} with a slice"
     );
 
+    let retained_key = CacheKey::hash(1, "retained", "value");
+    let retained = bytes::Bytes::from(vec![0x5c; 2 << 20]);
+    let insert = Region::new(GLOBAL);
+    cache.put_memory_only_bytes(retained_key.clone(), retained.clone());
+    let retained_allocated = insert.change().bytes_allocated;
+    assert!(retained_allocated < 64 * 1024);
+    let view = cache.get_memory_bytes(&retained_key).unwrap();
+    assert_eq!(view.as_ptr(), retained.as_ptr());
+    let read = Region::new(GLOBAL);
+    let copy = cache.get(&retained_key).unwrap().unwrap();
+    let read_allocated = read.change().bytes_allocated;
+    assert_eq!(copy.as_slice(), view.as_ref());
+    assert!(read_allocated < view.len() + 64 * 1024);
+    assert_eq!(cache.get_memory_shared(&retained_key).unwrap().as_ref(), view.as_ref());
+    assert_eq!(cache.get_memory_bytes(&retained_key).unwrap().as_ptr(), retained.as_ptr());
+    drop(retained);
+    cache.invalidate(&retained_key).unwrap();
+    assert!(cache.get_memory_bytes(&retained_key).is_none());
+    assert_eq!(view[view.len() - 1], 0x5c);
+    eprintln!("2 MiB retained memory-only write allocated {retained_allocated} bytes");
+
     #[cfg(feature = "rocksdb-ssd")]
     {
         use matrixcache::{CacheReadTier, CacheTier};
