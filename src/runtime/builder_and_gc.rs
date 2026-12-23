@@ -3056,8 +3056,10 @@ impl CacheInner {
         }
         let value = self.slab_memory_payload(value.as_ref()).unwrap_or_else(|| {
             if let IncomingCacheValue::Retained(bytes) = value {
-                return MemoryPayload::Retained(Box::new(RetainedMemoryPayload {
+                return MemoryPayload::External(Box::new(ExternalMemoryPayload {
+                    slot_bytes: bytes.len(),
                     bytes: bytes.clone(),
+                    ownership: ExternalMemoryOwnership::Retained,
                     shared: std::sync::OnceLock::new(),
                 }));
             }
