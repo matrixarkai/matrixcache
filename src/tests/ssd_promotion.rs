@@ -222,7 +222,7 @@ fn owned_ssd_refill_copies_into_slab_only_for_current_probe() {
 
     let epoch = inner.ssd_batch_probe_epoch(&[&key]);
     assert!(cache.refill_ssd_view_or_defer(&mut inner, &key, &value, epoch));
-    let MemoryPayload::Slab(payload) = &inner.memory[&key].value else {
+    let MemoryPayload::External(payload) = &inner.memory[&key].value else {
         panic!("expected a slab-backed refill");
     };
     assert_eq!(&payload.bytes[..], b"device");

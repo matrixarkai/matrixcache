@@ -15394,7 +15394,7 @@ mod tests {
             assert_eq!(first.as_ref(), b"payload");
             assert_eq!(first.as_ptr(), second.as_ptr());
             let inner = cache.shard_for_key(key).inner.read().unwrap();
-            let MemoryPayload::Slab(resident) = &inner.memory[key].value else {
+            let MemoryPayload::External(resident) = &inner.memory[key].value else {
                 panic!("each shard should admit values into the configured pool");
             };
             assert!(resident.shared.get().is_none());
@@ -27863,7 +27863,7 @@ fn owning_batch_keeps_slab_views_and_refills_cold_results() {
     assert_eq!(first.as_ptr(), duplicate.as_ptr());
     assert!(mixed[1].is_none());
     let inner = cache.inner.read().unwrap();
-    let MemoryPayload::Slab(resident) = &inner.memory[&cold].value else {
+    let MemoryPayload::External(resident) = &inner.memory[&cold].value else {
         panic!("the refill did not install a slab resident");
     };
     assert!(resident.shared.get().is_none());
