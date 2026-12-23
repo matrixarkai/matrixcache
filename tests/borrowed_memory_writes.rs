@@ -21,7 +21,10 @@ fn borrowed_memory_writes_skip_staging_allocations_and_preserve_admission() {
     let borrowed = Region::new(GLOBAL);
     cache.put_memory_only_slice(borrowed_key.clone(), &payload);
     let borrowed_bytes = borrowed.change().bytes_allocated;
-    assert_eq!(cache.get_memory(&borrowed_key), cache.get_memory(&legacy_key));
+    assert_eq!(
+        cache.get_memory(&borrowed_key),
+        cache.get_memory(&legacy_key)
+    );
     payload[0] = 0x80;
     assert_eq!(cache.get_memory_shared(&borrowed_key).unwrap()[0], 0xd4);
     assert!(legacy_bytes >= borrowed_bytes + payload.len() - 64 * 1024);
@@ -51,8 +54,14 @@ fn borrowed_memory_writes_skip_staging_allocations_and_preserve_admission() {
     let read_allocated = read.change().bytes_allocated;
     assert_eq!(copy.as_slice(), view.as_ref());
     assert!(read_allocated < view.len() + 64 * 1024);
-    assert_eq!(cache.get_memory_shared(&retained_key).unwrap().as_ref(), view.as_ref());
-    assert_eq!(cache.get_memory_bytes(&retained_key).unwrap().as_ptr(), retained.as_ptr());
+    assert_eq!(
+        cache.get_memory_shared(&retained_key).unwrap().as_ref(),
+        view.as_ref()
+    );
+    assert_eq!(
+        cache.get_memory_bytes(&retained_key).unwrap().as_ptr(),
+        retained.as_ptr()
+    );
     drop(retained);
     cache.invalidate(&retained_key).unwrap();
     assert!(cache.get_memory_bytes(&retained_key).is_none());
@@ -64,12 +73,13 @@ fn borrowed_memory_writes_skip_staging_allocations_and_preserve_admission() {
         use matrixcache::{CacheReadTier, CacheTier};
         let directory = tempfile::tempdir().unwrap();
         let cache = MultiLayerCache::with_options(
-            CacheOptions::new(8 << 20, 0, 32 << 20)
-                .with_ssd_paths([directory.path().join("ssd")]),
+            CacheOptions::new(8 << 20, 0, 32 << 20).with_ssd_paths([directory.path().join("ssd")]),
         );
         cache.start().unwrap();
         let control_key = CacheKey::hash(1, "ssd-control", "value");
-        cache.put_bypass_storage_for_tier(CacheTier::Ssd, control_key.clone(), oversized.clone()).unwrap();
+        cache
+            .put_bypass_storage_for_tier(CacheTier::Ssd, control_key.clone(), oversized.clone())
+            .unwrap();
         assert_eq!(cache.peek_tier(&control_key), Some(CacheReadTier::Ssd));
         cache.put_memory_only_slice(rejected_key.clone(), &oversized);
         assert_eq!(cache.peek_tier(&rejected_key), None);

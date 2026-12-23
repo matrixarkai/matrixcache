@@ -69,7 +69,9 @@ mod variable_compact_cache;
 pub use variable_compact_cache::{VariableCompactCache, VariableCompactError, VariableCompactSet};
 #[path = "runtime/online_compact_cache.rs"]
 mod online_compact_cache;
-pub use online_compact_cache::{OnlineCompactCache, OnlineFixedCompactCache, OnlineVariableCompactCache};
+pub use online_compact_cache::{
+    OnlineCompactCache, OnlineFixedCompactCache, OnlineVariableCompactCache,
+};
 include!("core/storage_config.rs");
 include!("runtime/replacement.rs");
 include!("runtime/storage_engines.rs");
