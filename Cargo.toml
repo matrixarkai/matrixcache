@@ -20,7 +20,7 @@ rocksdb-ssd = ["dep:rocksdb"]
 [dependencies]
 bytes = "1.12.2"
 ahash = "0.8"
-parking_lot = "0.12"
+parking_lot = "0.13"
 crc32c = "0.6.9"
 serde = { version = "1", features = ["derive", "rc"] }
 smallvec = "1"
