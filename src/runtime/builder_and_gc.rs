@@ -3054,8 +3054,15 @@ impl CacheInner {
             self.stats.eviction_oversize += 1;
             return false;
         }
-        let value = self.slab_memory_payload(value.as_ref())
-            .unwrap_or_else(|| MemoryPayload::Heap(value.share()));
+        let value = self.slab_memory_payload(value.as_ref()).unwrap_or_else(|| {
+            if let IncomingCacheValue::Retained(bytes) = value {
+                return MemoryPayload::Retained(Box::new(RetainedMemoryPayload {
+                    bytes: bytes.clone(),
+                    shared: std::sync::OnceLock::new(),
+                }));
+            }
+            MemoryPayload::Heap(value.share())
+        });
         self.admit_memory_payload(key, value, eviction_started)
     }
 
