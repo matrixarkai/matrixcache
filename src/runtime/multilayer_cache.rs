@@ -2033,30 +2033,32 @@ struct MemoryResident {
     meta: Option<CacheEntryMeta>,
 }
 
-enum IncomingCacheValue {
+enum IncomingCacheValue<'a> {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
     View(bytes::Bytes),
+    Borrowed(&'a [u8]),
 }
 
-impl AsRef<[u8]> for IncomingCacheValue {
+impl AsRef<[u8]> for IncomingCacheValue<'_> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Owned(value) => value,
             Self::Shared(value) => value,
             Self::View(value) => value,
+            Self::Borrowed(value) => value,
         }
     }
 }
 
-impl IncomingCacheValue {
+impl IncomingCacheValue<'_> {
     fn len(&self) -> usize {
         self.as_ref().len()
     }
 
     fn existing_shared(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Self::Owned(_) | Self::View(_) => None,
+            Self::Owned(_) | Self::View(_) | Self::Borrowed(_) => None,
             Self::Shared(value) => Some(value),
         }
     }
@@ -2066,6 +2068,7 @@ impl IncomingCacheValue {
             Self::Owned(value) => value,
             Self::Shared(value) => value.as_ref().to_vec(),
             Self::View(value) => value.to_vec(),
+            Self::Borrowed(value) => value.to_vec(),
         }
     }
 
@@ -2074,6 +2077,11 @@ impl IncomingCacheValue {
             Self::Shared(value) => Arc::clone(value),
             Self::View(value) => {
                 let shared = Arc::from(value.as_ref());
+                *self = Self::Shared(Arc::clone(&shared));
+                shared
+            }
+            Self::Borrowed(value) => {
+                let shared = Arc::from(*value);
                 *self = Self::Shared(Arc::clone(&shared));
                 shared
             }
@@ -9385,6 +9393,15 @@ impl MultiLayerCache {
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
+        self.put_memory_only_value(key, IncomingCacheValue::Owned(value));
+    }
+
+    /// Copy a borrowed value directly into the memory tier if it is admitted.
+    pub fn put_memory_only_slice(&self, key: CacheKey, value: &[u8]) {
+        self.put_memory_only_value(key, IncomingCacheValue::Borrowed(value));
+    }
+
+    fn put_memory_only_value(&self, key: CacheKey, mut value: IncomingCacheValue<'_>) {
         let started = Instant::now();
         let mut inner = self.inner.write().expect("cache lock poisoned");
         if !inner.started {
@@ -9399,7 +9416,7 @@ impl MultiLayerCache {
             0,
             CacheAdmissionReason::MemoryOnly,
         );
-        if !inner.put_memory(&key, value) {
+        if !inner.put_memory_value(&key, &mut value) {
             inner.stats.refill_failures += 1;
         }
         inner.record_put_latency(started);
@@ -15136,7 +15153,7 @@ impl CacheInner {
     fn put_with_request_value(
         &mut self,
         key: &CacheKey,
-        mut value: IncomingCacheValue,
+        mut value: IncomingCacheValue<'_>,
         request: Option<CacheAdmissionRequest>,
         ttl_override_millis: Option<u64>,
     ) -> Result<(), CacheError> {
@@ -15176,7 +15193,7 @@ impl CacheInner {
     fn put_with_request_inner(
         &mut self,
         key: &CacheKey,
-        value: &mut IncomingCacheValue,
+        value: &mut IncomingCacheValue<'_>,
         request: Option<CacheAdmissionRequest>,
         ttl_millis: u64,
     ) -> Result<bool, CacheError> {
@@ -15389,7 +15406,7 @@ impl CacheInner {
         Ok(true)
     }
 
-    fn put_batch_with_requests<T: std::borrow::BorrowMut<IncomingCacheValue>>(
+    fn put_batch_with_requests<'a, T: std::borrow::BorrowMut<IncomingCacheValue<'a>>>(
         &mut self,
         entries: impl IntoIterator<Item = (CacheKey, T, usize)>,
     ) -> Result<usize, CacheError> {
