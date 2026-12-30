@@ -23,7 +23,7 @@ ahash = "0.8"
 parking_lot = "0.12"
 crc32c = "0.6.9"
 serde = { version = "1", features = ["derive", "rc"] }
-smallvec = "1"
+smallvec = "2"
 thiserror = "2"
 zstd = "0.14"
 rocksdb = { version = "0.25", default-features = false, optional = true }
